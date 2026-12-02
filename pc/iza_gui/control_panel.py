@@ -11,6 +11,7 @@ from pyqtgraph.Qt import QtCore, QtWidgets
 
 import iza_ctrl
 from . import dac_state, theme
+from .startup import prepare_session
 from .widgets import CollapsibleSection, FreqSpinBox, Led, labeled_row
 
 UNITY = iza_ctrl.AMP_DEFAULT        # 0x8000
@@ -57,6 +58,7 @@ class ControlPanel(QtWidgets.QWidget):
         # each connection starts from scratch: the first poll decides
         client.connected.connect(
             lambda _ok: self._show_dac_state(self._dac.reset()))
+        client.connected.connect(self._startup_connection)
 
     # =====================================================================
     # helpers
@@ -92,8 +94,7 @@ class ControlPanel(QtWidgets.QWidget):
         self.btn_reset = QtWidgets.QPushButton("⏹ Stop / Reset")
         self.btn_reset.setToolTip(
             "Stop the instrument and hold all internal processing, and the DAC "
-            "chip, in reset. The DAC loses its setup: to resume, press ▶ Start, "
-            "then ① Initialize DAC + ADC.")
+            "chip, in reset. To resume, press Initialize DAC + ADC.")
         self.btn_run.clicked.connect(lambda: self._submit("run", lambda c: c.run()))
         self.btn_reset.clicked.connect(
             lambda: self._submit("reset", lambda c: c.reset_all()))
@@ -110,19 +111,15 @@ class ControlPanel(QtWidgets.QWidget):
         # analog output/input is garbage — surface it prominently here.
         self.btn_init = QtWidgets.QPushButton("① Initialize DAC + ADC")
         self.btn_init.setProperty("accent", True)
+        self.btn_init.setEnabled(False)
         self.btn_init.setToolTip(
-            "Run the AD9122 DAC (2× interpolation) and AD9467 ADC power-up "
-            "sequences. REQUIRED after every board power-up and after every "
-            "Stop / Reset — without it the analog output and input are "
-            "garbage. Press Start first if the instrument is stopped.")
+            "Start the instrument and initialize the AD9122 DAC (2× interpolation) "
+            "and AD9467 ADC. Use this to retry startup or resume after Stop / Reset.")
         self.btn_init.clicked.connect(self._init_converters)
-        warn = QtWidgets.QLabel(
-            "⚠ Run after every board power-up, and after ▶ Start following a "
-            "Stop / Reset, or the output/input is garbage.")
-        warn.setWordWrap(True)
-        warn.setStyleSheet(f"color: {theme.WARN};")
+        self.startup_status = QtWidgets.QLabel()
+        self.startup_status.setWordWrap(True)
         sec.add(self.btn_init)
-        sec.add(warn)
+        sec.add(self.startup_status)
 
         # Live check that the DAC still holds its init: the status poll reads
         # SYS_CTRL0 bit 4 and the DAC's Data-format register (see dac_state).
@@ -252,11 +249,6 @@ class ControlPanel(QtWidgets.QWidget):
                             stretch_label=70))
         return sec
 
-    def current_freqs(self):
-        """Actual (grid-snapped) excitation frequency per channel, in Hz."""
-        return {ch: self._snap(self.freq_spin[ch].value())[1]
-                for ch in range(4)}
-
     def _snap(self, hz):
         fcw = round(hz / RASTER)
         fcw = max(0, min(FCW_MAX - 1, fcw))
@@ -346,13 +338,6 @@ class ControlPanel(QtWidgets.QWidget):
 
     def _rx_mask(self):
         return sum(1 << ch for ch in range(4) if self.rx_chk[ch].isChecked())
-
-    def set_rx_enabled(self, ch, on):
-        """Programmatic demod-channel enable (e.g. from the scope's show-
-        channel checkboxes).  Sends the channel-mask command if it changes."""
-        if self.rx_chk[ch].isChecked() == on:
-            return
-        self.rx_chk[ch].setChecked(on)      # toggled -> _apply_channel_mask
 
     def _apply_channel_mask(self):
         tx = self._tx_mask()
@@ -474,11 +459,14 @@ class ControlPanel(QtWidgets.QWidget):
     def _apply_auto_pkt(self, rx, adc):
         sw = iza_ctrl.IzaCtrl.stride_words(rx, adc)
         rpp = max(1, min(255, iza_ctrl.MTU_PAYLOAD // (sw * 4)))
+        self._show_packet_size(sw, rpp)
+        self._submit("pkt", lambda c: c.set_pkt_cfg(rpp))
+
+    def _show_packet_size(self, sw, rpp):
         self.rpp_spin.blockSignals(True)
         self.rpp_spin.setValue(rpp)
         self.rpp_spin.blockSignals(False)
         self.stride_lbl.setText(f"stride {sw} words ({sw*4} B), {rpp} rec/pkt")
-        self._submit("pkt", lambda c: c.set_pkt_cfg(rpp))
 
     # =====================================================================
     # Advanced — DAC/ADC init + raw reg/SPI
@@ -559,10 +547,16 @@ class ControlPanel(QtWidgets.QWidget):
         return sec
 
     def _init_converters(self):
-        """One-click startup init: DAC (2× interp) then ADC — the sequence the
-        board needs after every power-up."""
-        self._submit("dac-init", lambda c: c.dac_init(2))
-        self._submit("adc-init", lambda c: c.adc_init("off"))
+        self.prepare_instrument(force_init=True)
+
+    def prepare_instrument(self, force_init=False):
+        self.startup_status.setText("Checking converter setup…")
+        self.btn_init.setEnabled(False)
+        self._submit("Startup", lambda c: prepare_session(c, force_init=force_init))
+
+    def _startup_connection(self, connected):
+        self.btn_init.setEnabled(connected)
+        self.startup_status.clear()
 
     def _dac_init(self):
         interp = [1, 2, 4, 8][self.cmb_interp.currentIndex()]
@@ -601,7 +595,14 @@ class ControlPanel(QtWidgets.QWidget):
     # client result / error routing
     # =====================================================================
     def _on_result(self, label, value):
-        if label == "__headroom__" and value is not None:
+        if label == "Startup":
+            self.btn_init.setEnabled(True)
+            message, dac_checks = value
+            if dac_checks is not None:
+                self._show_dac_state(self._dac.on_init_result(dac_checks))
+            self.startup_status.setText(message)
+            self.client.log.emit("ok", message)
+        elif label == "__headroom__" and value is not None:
             self.headroom.setValue(int(value))
         elif label.startswith("regread"):
             self.reg_val.setText(hex(value))
@@ -611,6 +612,7 @@ class ControlPanel(QtWidgets.QWidget):
             if label == "dac-init":
                 self._show_dac_state(self._dac.on_init_result(value))
         elif label == "reset":
+            self.startup_status.clear()
             self._show_dac_state(self._dac.on_reset_command())
         elif label in ("spi-dac", "spi-adc"):
             self.raw_status.setText("SPI rx: "
@@ -620,7 +622,10 @@ class ControlPanel(QtWidgets.QWidget):
             self._refresh_headroom()
 
     def _on_error(self, label, msg):
-        if label.startswith(("regread", "regwrite", "spi-")):
+        if label == "Startup":
+            self.btn_init.setEnabled(self.client.is_connected())
+            self.startup_status.setText(f"Startup failed. {msg}")
+        elif label.startswith(("regread", "regwrite", "spi-")):
             self.raw_status.setText(f"{label} error: {msg}")
         elif label in ("dac-init", "adc-init"):
             self.chip_status.setText(f"{label} error: {msg}")
@@ -663,6 +668,7 @@ class ControlPanel(QtWidgets.QWidget):
         if not regs:
             self.run_led.set_color(theme.TEXT_DIM)
             self.run_state.setText("no link")
+            self.startup_status.clear()
             self._show_dac_state(self._dac.on_link_lost())
             return
         run = bool(regs.get(0, 0) & (1 << iza_ctrl.B_RUN))
@@ -707,4 +713,7 @@ class ControlPanel(QtWidgets.QWidget):
             for w in blk:
                 w.blockSignals(False)
         self._refresh_headroom()
-        self._apply_auto_pkt(self._rx_mask(), self.chk_adc.isChecked())
+        # A connect/reconnect must only observe a running measurement. Framing
+        # changes are reserved for deliberate edits in the controls above.
+        sw = iza_ctrl.IzaCtrl.stride_words(self._rx_mask(), self.chk_adc.isChecked())
+        self._show_packet_size(sw, regs.get(iza_ctrl.R_PKT_CFG, 0) & 0xFF)

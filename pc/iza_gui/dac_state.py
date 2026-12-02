@@ -22,8 +22,7 @@ OK = "ok"                   # dac_init setup is in place
 NEEDS_INIT = "needs-init"   # reset or never initialized
 SUSPECT = "suspect"         # init failed or its FIFO checks did not pass
 
-HELD = ("DAC held in reset (stopped). Press ▶ Start, then "
-        "① Initialize DAC + ADC.")
+HELD = "DAC held in reset (stopped). Press ① Initialize DAC + ADC to resume."
 LOST = ("DAC lost its setup (it was reset). Press ① Initialize DAC + ADC.")
 NO_REPLY = ("DAC not answering on SPI (reads 0xFF). Check the DAC board and its "
             "power; Initialize can't work until it answers.")
@@ -60,7 +59,7 @@ class DacInitTracker:
         if not self.needs_attention:
             return ""
         if self.reason == HELD:
-            return "⚠ DAC in reset: ▶ Start, then ① Initialize"
+            return "⚠ DAC in reset: press ① Initialize"
         if self.reason == NO_REPLY:
             return "⚠ DAC not answering"
         return "⚠ DAC needs ① Initialize"

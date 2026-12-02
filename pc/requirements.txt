@@ -9,6 +9,7 @@
 numpy>=1.23
 pyqtgraph>=0.13
 PySide6>=6.5
+tftpy==0.8.7  # serve the optional Ethernet boot image from the Windows app
 
 # optional
 scipy>=1.9

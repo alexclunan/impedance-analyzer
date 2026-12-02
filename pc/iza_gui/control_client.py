@@ -38,6 +38,10 @@ class VerifyingCtrl(iza_ctrl.IzaCtrl):
         self._log_cb = log_cb
         self._depth = 0          # >0 = inside a compound op: skip inner logs
         self.quiet = False
+        self.loaded_filter = None   # a design this connection successfully loaded
+        self._filter_commit = None
+        self.cic_rate = None
+        self._pipeline_released = True
 
     # ---- logging helpers ----
     def _log(self, kind, text):
@@ -53,17 +57,39 @@ class VerifyingCtrl(iza_ctrl.IzaCtrl):
             self._depth -= 1
 
     # ---- FPGA AXI registers ----
+    def _observe_register(self, reg, value):
+        if reg == iza_ctrl.R_SYS_CTRL:
+            self._pipeline_released = bool(value & (1 << iza_ctrl.B_PIPE_RSTN))
+            if not self._pipeline_released:
+                self.loaded_filter = None
+                self.cic_rate = None
+        if reg == iza_ctrl.R_FIR_CMD:
+            if value != self._filter_commit:
+                self.loaded_filter = None
+            opcode = (value >> 16) & 3
+            rate = (value >> iza_ctrl.FIR_RATE_SHIFT) & 0x1FFF
+            if (self._pipeline_released and opcode == iza_ctrl.FIR_OP_COMMIT
+                    and iza_ctrl.FIR_RATE_MIN <= rate <= iza_ctrl.FIR_RATE_MAX):
+                self.cic_rate = rate
+            elif value == 0:
+                self.cic_rate = None
+
     def reg_read(self, reg):
         try:
             val = super().reg_read(reg)
         except Exception as e:
             self._log("err", f"regread  {reg:<2}  FAILED: {e}")
             raise
+        self._observe_register(reg, val)
         self._log("ok", f"regread  {reg:<2}  -> 0x{val:08X}")
         return val
 
     def reg_write(self, reg, value):
         value &= 0xFFFFFFFF
+        if (reg == iza_ctrl.R_FIR_CMD
+                or (reg == iza_ctrl.R_SYS_CTRL and not value & (1 << iza_ctrl.B_PIPE_RSTN))):
+            # A raw register edit, reset, or .coe upload invalidates the design.
+            self.loaded_filter = None
         try:
             super().reg_write(reg, value)
             with self._nested():
@@ -73,10 +99,31 @@ class VerifyingCtrl(iza_ctrl.IzaCtrl):
             raise
         if rb == value:
             self._log("ok", f"regwrite {reg:<2} <- 0x{value:08X}  verified")
+            if reg == iza_ctrl.R_FIR_CMD:
+                self._filter_commit = rb
+            self._observe_register(reg, rb)
         else:
             self._log("warn", f"regwrite {reg:<2} <- 0x{value:08X}  "
                               f"READBACK 0x{rb:08X} MISMATCH")
+            if reg == iza_ctrl.R_FIR_CMD:
+                raise iza_ctrl.CtrlError("FIR command register failed readback")
         return rb
+
+    def load_design(self, design, payload):
+        self.loaded_filter = None
+        count = self.fir_load(payload, rate=design.rate)
+        self.loaded_filter = design
+        return count
+
+    def recording_settings(self):
+        """Read on the control worker, after any queued tone/filter commands."""
+        self.reg_read(iza_ctrl.R_SYS_CTRL)
+        self.reg_read(iza_ctrl.R_FIR_CMD)
+        enable = self.reg_read(iza_ctrl.R_CH_EN)
+        freqs = {ch: (self.reg_read(reg) & iza_ctrl.FCW_MASK) * iza_ctrl.RASTER_HZ
+                 for ch, reg in enumerate(iza_ctrl.R_CH_FA)}
+        cutoff = float(self.loaded_filter.metrics["f3_hz"]) if self.loaded_filter else None
+        return dict(freqs=freqs, channel_enable=enable, lpf_hz=cutoff, cic_rate=self.cic_rate)
 
     # ---- converter chips over SPI ----
     def spi(self, bus, data):
@@ -240,13 +287,26 @@ class ControlClient(QtCore.QObject):
         self._poll_status()
         self._poll.start(1000)
 
-    def disconnect_board(self):
+    def disconnect_board(self, *, disarm=False):
         self._poll.stop()
         self._stop_events()
-        if self.ctrl is not None:
+        ctrl = self.ctrl
+        if ctrl is not None:
             self.log.emit("cmd", "disconnect")
         self.ctrl = None
         self._gen += 1
+        if ctrl is not None:
+            # The worker owns this socket. Finish any operation already on the
+            # wire before sending the final disarm or closing the descriptor.
+            def finish_connection():
+                try:
+                    if disarm:
+                        ctrl.trig_off()
+                except (OSError, iza_ctrl.CtrlError):
+                    pass  # offline at shutdown; the board also has a watchdog
+                finally:
+                    ctrl.sock.close()
+            self._pool.start(finish_connection)
         self.connected.emit(False)
 
     def is_connected(self):
@@ -315,10 +375,14 @@ class ControlClient(QtCore.QObject):
             self.error.emit(label, "not connected")
             return
         ctrl = self.ctrl
+        gen = self._gen
         if not label.startswith("__"):
             self.log.emit("cmd", label)
         self._pending += 1
-        self._pool.start(_Task(label, self._gen, lambda: fn(ctrl), self._sig))
+        # Old callbacks are dropped by generation. Skip their actual hardware
+        # writes too if the operator disconnected before the task could start.
+        self._pool.start(_Task(label, gen, lambda: fn(ctrl) if gen == self._gen else None,
+                               self._sig))
 
     # ---- status poll ----
     def _poll_status(self):

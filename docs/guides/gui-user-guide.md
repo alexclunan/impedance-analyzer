@@ -4,10 +4,10 @@
 instrument — a LabOne-style front end over the same `iza_ctrl` control client and
 UDP data stream the CLIs use.
 
-```bash
-cd petalinux_overlay/pc
-python -m iza_gui
-```
+On a prepared Windows bench PC, open **Impedance Analyzer.exe**. See the
+[operator quick-start](operator-quickstart.md) for Ethernet setup. From source,
+run `python iza_desktop.py` in `pc` for automatic startup or
+`python -m iza_gui` for manual connection.
 
 Requires `PySide6`, `pyqtgraph`, and `numpy`.
 
@@ -44,18 +44,16 @@ recording starts.
 
 ### Control
 Drives the instrument through `iza_ctrl`:
-- **System:** **▶ Start** / **⏹ Stop / Reset** (`run`/`reset`) and the
-  **① Initialize DAC + ADC** button, with a warning banner. Initialize is needed
-  after every power-up **and after every Stop / Reset**: holding the DAC in reset
-  (`SYS_CTRL0` bit 4 = 0) puts its registers back to power-on defaults, and
-  **Start** does not redo the setup. After a Stop / Reset, press **Start**, then
-  **Initialize**. `SYS_CTRL0` has no ADC reset bit, so it is the DAC that needs
-  it, but re-running both is harmless.
+- **System.** The desktop launcher checks the board at connection and prepares
+  the converters when needed. **Initialize DAC + ADC** starts the instrument,
+  applies the converter setup and checks the readback. Click it after **Stop /
+  Reset** or to retry a failed startup. **▶ Start** and **⏹ Stop / Reset**
+  provide direct control of the FPGA run and reset bits.
 - **DAC setup indicator** (under Initialize): the status poll reads `SYS_CTRL0`
   about once a second and, while the DAC is out of reset (`SYS_CTRL0` bit 4 = 1),
   also its Data-format register (`0x03`). It shows a green **DAC initialized**,
   or a warning naming the next step:
-  - **held in reset**: press **Start**, then **Initialize**;
+  - **held in reset**: press **Initialize DAC + ADC**;
   - **lost its setup**: press **Initialize**;
   - **not answering**: SPI reads `0xFF`; check the DAC board;
   - **FIFO alignment check failed**: the last Initialize ran, but its
@@ -64,7 +62,7 @@ Drives the instrument through `iza_ctrl`:
     error status from the board; the error is shown in brackets). Re-run
     **Initialize**.
 
-  A short form of the warning ("⚠ DAC in reset: ▶ Start, then ① Initialize",
+  A short form of the warning ("⚠ DAC in reset: press ① Initialize",
   "⚠ DAC needs ① Initialize" or "⚠ DAC not answering") stays in the status bar
   (bottom right); hover over it for the full text. The full warning is written
   once to the command log, and an **ok** line is logged when it clears. If the
@@ -94,14 +92,25 @@ Drives the instrument through `iza_ctrl`:
   bitstream; see the FPGA developer guide.
 
 ### Scope
-Real-time traces of demod magnitude/phase (and raw ADC when enabled):
-- **Counts toggle** — display raw 32-bit counts vs normalized full scale.
-- **Threshold overlay** — draws the trigger amplitude threshold on the demod plot
-  so you can see which peaks would fire (these lines are excluded from autorange
-  so they never blow out the Y bounds).
-- **Trigger markers** — fired events appear as points on the timeline.
-- **Plot show/hide** checkboxes (only show plots in use); **pop-out** a single
-  plot into its own window.
+
+Each streaming demodulator has a column with its magnitude above its phase in
+degrees. With all four enabled, the scope shows eight tiles. **Plot value**
+switches the top row to magnitude, in-phase X, or quadrature Y. The raw ADC
+time trace and input spectrum appear below the channel tiles when the raw
+monitor is enabled.
+
+- **Show channels** hides or restores both tiles for a channel. All enabled
+  channels continue streaming and recording while hidden. Use the demodulator
+  controls to change which channels the board sends.
+- **Time window**, **Follow**, pause, decimation, and the two draggable time
+  cursors apply across the time plots. Each tile scales its vertical axis
+  independently. **Counts**, **Normalize**, and **Log Y** apply to the entire
+  value row.
+- **Math trace** displays the selected operation on channel A's value tile.
+  Trigger markers and threshold lines appear on the trigger amplitude channel.
+- **Show plots** toggles whole rows. To enlarge an individual tile, choose it
+  under **Expand** and click **Pop out**. It shares the live controls. Closing
+  its window returns the tile to the grid.
 
 ### Numeric
 Large LabOne-style metric cards per channel with a persistence "histogram" bar
@@ -125,8 +134,24 @@ register-write read-back verification and trigger events.
 
 ## Recording
 
-Click **Record** to stream the relative differential admittance to disk. Each
-session has a unique `iza_<timestamp>_<suffix>/D1/` directory:
+Click **Record** and choose a destination. Each session gets a unique directory,
+for example `iza_20261202_103015_ch0-500kHz_ch1-1MHz_LPF-250Hz_div4_k3n2p8a1/D1/`.
+The GUI reads the board's tone enables and frequencies at the start of the
+session. `ch` identifies a tone enabled for both excitation and measurement,
+`tx` or `rx` identifies a tone enabled in one direction, and `ADC` indicates raw
+ADC capture. `div4` means the recorder saves every fourth incoming record.
+Scope visibility does not affect these settings.
+
+The LPF label gives the calculated −3 dB cutoff of a filter successfully loaded
+with **Design + Load** on this connection. The board has no coefficient readback.
+After reconnecting, or when using a raw coefficient upload, the label is
+`LPF-unknown`. With no control readback, the GUI can still record incoming
+data and labels the tones and cutoff as unknown. The folder describes the
+initial setup. The exact snapshot is in `meta.json` under `settings_at_start`.
+The frequency column in each ziBin file also uses the starting frequency.
+Start a new session after retuning if that column should match every sample.
+
+Inside `D1/`:
 
 - `Freq<N>.ziBin`: **Relative differential admittance**, the `x + jy` values
   with unchanged scaling and the seven-column big-endian float64 layout

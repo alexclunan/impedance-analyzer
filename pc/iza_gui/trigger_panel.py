@@ -535,7 +535,7 @@ class TriggerPanel(QtWidgets.QWidget):
 
     def _update_latency(self, *_):
         """Estimate ADC → trigger-engine decision latency (CIC+FIR+DMA+PS)."""
-        native = current_output_hz()                        # 200 MHz / R
+        native = current_output_hz(self.client.ctrl)
         R = int(round(fd.FS_IN_DEFAULT / native))
         cic = fd.cic_delay_s(R)
         f = getattr(self._filters, "loaded", None)
@@ -604,7 +604,7 @@ class TriggerPanel(QtWidgets.QWidget):
 
     def _update_baseline_hint(self, *_):
         n = self.spin_shift.value()
-        fs = current_output_hz()            # CIC output = 200 MHz / R (record rate)
+        fs = current_output_hz(self.client.ctrl)
         ms = (1 << n) / fs * 1e3            # 2^n records at the current record rate
         self.lbl_base.setText(f"≈ {ms:.2f} ms")
 

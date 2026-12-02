@@ -48,13 +48,31 @@ Verify on boot: `dmesg | grep -i dma`, `ls /dev/dma_proxy_*`.
 
 ## 3. PC software
 
-No build step. From `petalinux_overlay/pc/`:
+From `pc/`:
 ```bash
-python -m iza_gui          # GUI
+python iza_desktop.py      # bench launcher with automatic Ethernet startup
+python -m iza_gui          # manual connection
 python iza_ctrl.py ...     # CLI control
 ```
 Dependencies: `numpy` (all), `PySide6` + `pyqtgraph` (GUI/live plot),
 `matplotlib` (offline plots), `scipy` (optional, `iza_sender --hq`).
+
+### Build the portable Windows application
+
+On a Windows x64 build PC with Python 3.12, run in PowerShell from `pc`.
+The build creates a ZIP with the desktop executable, its runtime,
+the SD image preparation utility and the operator guides.
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r windows-build-requirements.txt
+.\.venv\Scripts\python.exe build_windows.py Impedance-Analyzer-Windows.zip
+.\.venv\Scripts\python.exe tests\smoke_windows_zip.py Impedance-Analyzer-Windows.zip
+```
+
+The smoke test starts the extracted application against a simulated analyzer on
+Windows loopback. Give lab members the ZIP and follow the
+[operator quick-start](operator-quickstart.md).
 
 ## 4. Documentation (this `docs/` tree)
 

@@ -28,6 +28,24 @@ optional item of the frequency-entry change below. Check that the box's
 
 ## Implemented
 
+### Bench startup, scope and recording (2026-12-02)
+
+- Windows operators can open **Impedance Analyzer.exe** on a prepared Ethernet
+  link. The app checks the board, initializes a cold instrument and preserves
+  a running converter setup. The Windows package includes the SD preparation
+  utility. The prepared card boots on its own, or U-Boot can fetch a matching
+  Linux image from the app with a local SD fallback.
+- The scope has four channel columns, each with magnitude above phase. Display
+  controls apply across the tiles. Showing or hiding a channel only changes
+  the view. Acquisition and disk recording follow the board's measurement mask.
+- Session names record the start time, active channel frequencies, raw ADC
+  when enabled, the known LPF cutoff and the recording division. Unavailable
+  settings are labeled unknown. A unique suffix distinguishes repeated runs.
+- All 141 PC regression tests and four SD preparation tests passed. They cover
+  recorder file contents, tile behavior, converter startup and recovery, TFTP
+  transfer and SD image integrity. Physical cold boot and measurement remain
+  bench checks.
+
 ### GUI: warn when the DAC needs re-initialization
 
 **Status:** implemented 2026-09-30, not yet committed or bench-tested ·

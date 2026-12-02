@@ -5,11 +5,18 @@ dropping in ControlClient, and the panel / status bar / command log through a
 real (offscreen, never shown) MainWindow.  Skipped if no Qt binding."""
 
 import os
+from pathlib import Path
+import struct
+import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import numpy as np
+
 import iza_ctrl
+import iza_packet
 
 try:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -98,6 +105,26 @@ class StaleResultTests(unittest.TestCase):
         self.assertEqual(self.seen, [])
         self.assertEqual(self.c._pending, 0)    # still accounted for
 
+    def test_disconnect_cancels_queued_startup_and_serializes_final_disarm(self):
+        ctrl = self.c.ctrl = mock.Mock()
+        in_flight = threading.Event()
+        release = threading.Event()
+        def first(_):
+            in_flight.set()
+            release.wait(5)
+        self.c.submit("read", first)
+        try:
+            self.assertTrue(in_flight.wait(2))
+            self.c.submit("Startup", lambda c: c.run())
+            self.c.disconnect_board(disarm=True)
+            ctrl.trig_off.assert_not_called()
+        finally:
+            release.set()
+        self.assertTrue(self.c._pool.waitForDone(5000))
+        _APP.processEvents()
+        self.assertEqual(ctrl.mock_calls, [mock.call.trig_off(), mock.call.sock.close()])
+        self.assertEqual(self.c._pending, 0)
+
 
 @unittest.skipIf(_QT_ERROR is not None, f"Qt unavailable: {_QT_ERROR}")
 class WarningWiringTests(unittest.TestCase):
@@ -113,6 +140,12 @@ class WarningWiringTests(unittest.TestCase):
     def connect(self):
         """What connect_board does, minus the network."""
         self.cl.ctrl = mock.Mock()
+        self.cl.ctrl.reg_read.return_value = 0
+        self.cl.ctrl.dac_read.return_value = 0
+        self.cl.ctrl.adc_read.return_value = 0
+        self.cl.ctrl.dac_headroom.return_value = 0.5
+        self.cl.ctrl.loaded_filter = None
+        self.cl.ctrl.cic_rate = None
         self.cl._gen += 1
         self.cl.connected.emit(True)
 
@@ -135,7 +168,7 @@ class WarningWiringTests(unittest.TestCase):
         self.cl.result.emit("reset", 0)          # ⏹ Stop / Reset
         lbl, vis, sb = self.shown()
         self.assertIn("held in reset", lbl)
-        self.assertEqual((vis, sb), (True, "⚠ DAC in reset: ▶ Start, then ① Initialize"))
+        self.assertEqual((vis, sb), (True, "⚠ DAC in reset: press ① Initialize"))
 
         self.poll(RUNNING, 0x00)                 # ▶ Start, DAC at defaults
         self.assertEqual(self.shown()[1:], (True, "⚠ DAC needs ① Initialize"))
@@ -164,7 +197,7 @@ class WarningWiringTests(unittest.TestCase):
         self.poll(0x00, None)
         self.cl.error.emit("dac-init", HELD_MSG)
         self.assertEqual(self.w.dac_warn.text(),
-                         "⚠ DAC in reset: ▶ Start, then ① Initialize")
+                         "⚠ DAC in reset: press ① Initialize")
 
     def test_link_down_greys_ok_indicator(self):
         self.connect()
@@ -215,6 +248,9 @@ class FakeBoard:
         self.gate.wait(5)
         if op == iza_ctrl.OP_REG_READ:
             return self.regs[reg], b""
+        if op == iza_ctrl.OP_REG_WRITE:
+            self.regs[reg] = value
+            return value, b""
         if op == iza_ctrl.OP_SPI_XFER:
             d = bytes(data)
             if target == iza_ctrl.SPI_DAC and d[0] & 0x80:    # DAC register read
@@ -277,6 +313,138 @@ class RealWorkerTests(unittest.TestCase):
         self.pump()
         self.assertEqual(self.w.control.run_state.text(), "RUNNING")
         self.assertEqual(self.w.control.dac_lbl.text(), "DAC initialized")
+
+    def test_hiding_a_measured_channel_keeps_all_its_recorded_rows(self):
+        self.board.regs[iza_ctrl.R_CH_EN] = 0x33      # TX/RX 0 and 1
+        self.board.regs[5:7] = [40, 80]               # 500 kHz and 1 MHz
+        self.w._connect()
+        self.cl._poll.stop()
+        self.pump()
+        self.cl._poll_status()
+        self.pump()
+
+        def send_pair(first):
+            payload = b"".join(struct.pack("<6I", t * 1000, 0, 100, 0, t + 1, 0)
+                               for t in (first, first + 1))
+            self.w.data._q.put((first // 2, 3, 6, payload, len(payload)))
+            self.w.data._drain()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory", return_value=tmp), \
+                    mock.patch.object(self.w.settings, "setValue"):
+                self.w.cmb_recrate.setEditText("Full")
+                self.w.btn_rec.click()
+                self.pump()
+            self.assertTrue(self.w.recorder.active)
+            try:
+                send_pair(0)
+                self.w.scope.ch_show[1].click()
+                self.pump()
+                self.assertEqual(self.board.regs[iza_ctrl.R_CH_EN], 0x33)
+                self.cl._poll_status()
+                self.pump()
+                self.assertFalse(self.w.scope.ch_show[1].isChecked())
+                send_pair(2)
+                self.w.scope.ch_show[1].click()
+                send_pair(4)
+            finally:
+                self.w.btn_rec.click()
+                self.w.recorder.stop()
+            folder = Path(self.w.recorder.session_dir)
+            self.assertIn("ch0-500kHz_ch1-1MHz_LPF-unknown_div1_", folder.parent.name)
+            rows = np.fromfile(folder / "Freq2.ziBin", dtype=">f8").reshape(-1, 7)
+            np.testing.assert_array_equal(rows[:, 1] * 2**30, np.arange(1, 7))
+            np.testing.assert_array_equal(rows[:, 3], np.full(6, 1e6))
+            np.testing.assert_allclose(rows[:, 0], np.arange(6) * 1000 / iza_packet.PL_CLK_HZ)
+            self.assertFalse((folder / "Freq3.ziBin").exists())
+
+    def test_folder_cutoff_requires_a_completed_design_load(self):
+        self.cl.connect_board("10.0.0.1")
+        self.cl._poll.stop()
+        self.pump()
+        ctrl = self.cl.ctrl
+        payload = [1] * iza_ctrl.FIR_NCOEF
+        design = SimpleNamespace(rate=2000, metrics={"f3_hz": 250.25})
+        self.assertIsNone(ctrl.recording_settings()["lpf_hz"])
+        ctrl.load_design(design, payload)
+        settings = ctrl.recording_settings()
+        self.assertEqual((settings["lpf_hz"], settings["cic_rate"]), (250.25, 2000))
+        with mock.patch.object(ctrl, "_xact", side_effect=iza_ctrl.CtrlError("offline")):
+            with self.assertRaises(iza_ctrl.CtrlError):
+                ctrl.load_design(design, payload)
+        self.assertIsNone(ctrl.recording_settings()["lpf_hz"])
+
+        ctrl.load_design(design, payload)
+        ctrl.fir_load(payload)        # raw .coe upload has no design metadata
+        settings = ctrl.recording_settings()
+        self.assertEqual((settings["lpf_hz"], settings["cic_rate"]), (None, 2000))
+        ctrl.load_design(design, payload)
+        self.board.regs[iza_ctrl.R_FIR_CMD] = 0     # board reboot / another load
+        settings = ctrl.recording_settings()
+        self.assertEqual((settings["lpf_hz"], settings["cic_rate"]), (None, None))
+
+    def test_existing_board_rate_is_read_before_record_decimation(self):
+        # Another GUI configured this board at R=8000, i.e. 25 krecords/s.
+        self.board.regs[iza_ctrl.R_FIR_CMD] = ((8000 << iza_ctrl.FIR_RATE_SHIFT)
+                                              | (iza_ctrl.FIR_OP_COMMIT << 16))
+        self.cl.connect_board("10.0.0.1")
+        self.cl._poll.stop()
+        self.pump()
+        settings = self.cl.ctrl.recording_settings()
+        self.assertEqual((settings["cic_rate"], settings["lpf_hz"]), (8000, None))
+        self.w.cmb_recrate.setEditText("5 kHz")
+        self.assertEqual(self.w._recrate_decim(), (5, 5000., False))
+
+    def test_filter_upload_strobes_reset_after_another_client(self):
+        self.cl.connect_board("10.0.0.1")
+        self.cl._poll.stop()
+        self.pump()
+        self.board.regs[iza_ctrl.R_FIR_CMD] = 1 << 31
+        ctrl = self.cl.ctrl
+        with mock.patch.object(ctrl, "reg_write", wraps=ctrl.reg_write) as writes:
+            ctrl.fir_load([0] * iza_ctrl.FIR_NCOEF)
+        words = [call.args[1] for call in writes.call_args_list]
+        self.assertEqual(words[0], iza_ctrl.FIR_OP_RESET << 16)
+        self.assertTrue(all((a ^ b) & (1 << 31) for a, b in zip(words, words[1:])))
+
+    def test_record_without_control_settings_still_starts(self):
+        # Covers a passive receiver, and a control timeout after Connect.
+        for connected in (False, True):
+            with self.subTest(connected=connected), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory", return_value=tmp), \
+                    mock.patch.object(self.w.settings, "setValue"):
+                if connected:
+                    self.cl.connect_board("10.0.0.1")
+                    self.cl._poll.stop()
+                    self.pump()
+                    with mock.patch.object(self.cl.ctrl, "recording_settings",
+                                           side_effect=iza_ctrl.CtrlError("timeout")):
+                        self.w.btn_rec.click()
+                        self.pump()
+                else:
+                    self.w.btn_rec.click()
+                self.assertTrue(self.w.recorder.active)
+                self.w.btn_rec.click()
+                self.w.recorder.stop()
+                self.w._poll_recording()
+                self.assertIn("_tones-unknown_LPF-unknown_", self.w.recorder.session_dir)
+
+    def test_disconnect_while_reading_settings_cancels_start(self):
+        self.cl.connect_board("10.0.0.1")
+        self.cl._poll.stop()
+        self.pump()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory", return_value=tmp), \
+                mock.patch.object(self.w.settings, "setValue"):
+            self.board.gate.clear()
+            self.w.btn_rec.click()
+            self.w._disconnect()
+            self.board.gate.set()
+            self.pump()
+            self.assertFalse(self.w.recorder.active)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            self.assertFalse(self.w.btn_rec.isChecked())
+            self.assertTrue(self.w.btn_rec.isEnabled())
 
     def test_result_in_flight_at_disconnect_is_dropped(self):
         self.cl.connect_board("10.0.0.1")

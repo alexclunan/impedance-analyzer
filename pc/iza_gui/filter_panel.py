@@ -26,10 +26,9 @@ Two entries in it are worth understanding:
                       board - it silently loads a different filter. The panel
                       always sends the full padded frame for this reason.
 
-  rate_settable       There is no CIC rate register yet, so R cannot be applied
-                      from here. Designs at a different R are allowed (they are
-                      what the rate register will enable) but loading one warns,
-                      because only the coefficients reach the board.
+  rate_settable       The current loader applies the CIC decimation carried
+                      in the REG3 commit. Earlier fixed-rate hardware accepts
+                      only coefficients.
 """
 
 import os
@@ -53,7 +52,7 @@ HW_PROFILE = {
     # iza_ctrl.FIR_NCOEF all carry this same number and must agree.
     "ncoef": 999,
     "width": fd.WIDTH,              # coefficient width
-    "rate_current": 1000,           # the R the bitstream is running
+    "rate_current": 1000,           # bitstream default until a rate is observed
     "rates_supported": list(fd.RATES),
     # The rate now rides REG3[30:18] on the commit, so a design at any
     # supported R can be applied from here.
@@ -62,13 +61,10 @@ HW_PROFILE = {
 }
 
 
-def current_output_hz():
-    """CIC output rate (= native record rate) for the R the bitstream runs.
-
-    The demod stream leaves the board at 200 MHz / R, so nothing downstream can
-    be recorded faster than this. fir_load() applies the rate on the commit, so
-    _load() keeps HW_PROFILE['rate_current'] in step and this stays accurate."""
-    return fd.fs_for_rate(HW_PROFILE["rate_current"])
+def current_output_hz(ctrl=None):
+    """Use this connection's last observed CIC rate, or the bitstream default."""
+    rate = getattr(ctrl, "cic_rate", None)
+    return fd.fs_for_rate(rate if isinstance(rate, int) else HW_PROFILE["rate_current"])
 
 
 CUTOFF_MIN, CUTOFF_MAX = 11.0, 10000.0
@@ -98,11 +94,14 @@ class FilterPanel(QtWidgets.QWidget):
         super().__init__(parent)
         self.client = client
         self.filter = None          # the last successful design
-        self.loaded = None          # the design actually on the board
         self._worker = None
         self._build_ui()
         self._on_mode_changed()
         self.design()               # show something useful immediately
+
+    @property
+    def loaded(self):
+        return getattr(self.client.ctrl, "loaded_filter", None)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -227,7 +226,7 @@ class FilterPanel(QtWidgets.QWidget):
 
         prof = (f"frame {HW_PROFILE['frame']} · "
                 f"{'folded' if HW_PROFILE['symmetric'] else 'non-symmetric'} · "
-                f"loader {HW_PROFILE['ncoef']} · R={HW_PROFILE['rate_current']}"
+                f"loader {HW_PROFILE['ncoef']} · default R={HW_PROFILE['rate_current']}"
                 f"{'' if HW_PROFILE['rate_settable'] else ' (fixed)'}")
         lbl = QtWidgets.QLabel("Hardware: " + prof)
         lbl.setProperty("dim", True)
@@ -498,15 +497,9 @@ class FilterPanel(QtWidgets.QWidget):
             self.status.setText("✗ " + str(e))
             self.client.log.emit("err", f"filter load: {e}")
             return
-        self.loaded = f
-        # The commit carries this filter's CIC rate (REG3[30:18]), so the board's
-        # output rate becomes 200 MHz / f.rate. Track it so the record-rate cap
-        # (app.current_output_hz) follows; optimistic — no readback exists.
-        if f.rate:
-            HW_PROFILE["rate_current"] = f.rate
         self.client.submit(
             f"fir load {f.metrics['f3_hz']:.4g} Hz, {len(payload)} coeffs",
-            lambda c, p=payload, r=f.rate: c.fir_load(p, rate=r))
+            lambda ctrl: ctrl.load_design(f, payload))
         self.status.setText(
             f"→ loading {len(payload)} coefficients "
             f"(shift {f.info['shift']} bits, delay "

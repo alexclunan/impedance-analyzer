@@ -24,6 +24,37 @@ from .recording_values import INVALID_INPUT, OVER_RANGE, admittance_values
 COLUMNS = ["t", "x", "y", "freq", "dio", "auxin0", "auxin1"]
 
 
+def _frequency_label(hz):
+    if hz >= 1e6:
+        return f"{hz / 1e6:.7g}MHz"
+    if hz >= 1e3:
+        return f"{hz / 1e3:.7g}kHz"
+    return f"{hz:.6g}Hz"
+
+
+def _session_prefix(freqs, channel_enable, lpf_hz, decim):
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    fields = ["iza", stamp]
+    if channel_enable is None:
+        fields.append("tones-unknown")
+    else:
+        tx, rx = channel_enable & 15, (channel_enable >> 4) & 15
+        for ch in range(4):
+            bit = 1 << ch
+            if not (tx | rx) & bit:
+                continue
+            role = "ch" if (tx & rx) & bit else ("tx" if tx & bit else "rx")
+            freq = _frequency_label(freqs[ch]) if ch in freqs else "unknown"
+            fields.append(f"{role}{ch}-{freq}")
+        if not (tx | rx):
+            fields.append("no-tones")
+        if channel_enable & 0x100:
+            fields.append("ADC")
+    fields.append("LPF-" + (_frequency_label(lpf_hz) if lpf_hz is not None else "unknown"))
+    fields.append(f"div{decim}")
+    return "_".join(fields) + "_"
+
+
 class ZiBinRecorder:
     """One GUI producer; one disk worker. No Qt dependency."""
 
@@ -44,17 +75,42 @@ class ZiBinRecorder:
     def busy(self):
         return self._thread is not None and self._thread.is_alive()
 
-    def start(self, base_dir, freqs=None, decim=1):
+    def start(self, base_dir, freqs=None, decim=1, *, channel_enable=None, lpf_hz=None,
+              cic_rate=None):
         if self.busy or self.active:
             raise RuntimeError("A recording is still active or being flushed")
         decim = max(1, int(decim))
-        frequencies = dict(freqs or {})
+        frequencies = {int(ch): float(hz) for ch, hz in (freqs or {}).items()}
         if any(not np.isfinite(v) or v < 0 for v in frequencies.values()):
             raise ValueError("Recording frequencies must be finite and nonnegative")
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        root = tempfile.mkdtemp(prefix=f"iza_{stamp}_", dir=base_dir)
+        if channel_enable is not None:
+            channel_enable = int(channel_enable)
+        if lpf_hz is not None:
+            lpf_hz = float(lpf_hz)
+            if not np.isfinite(lpf_hz) or lpf_hz <= 0:
+                raise ValueError("Filter cutoff must be positive and finite")
+        prefix = _session_prefix(frequencies, channel_enable, lpf_hz, decim)
+        if os.name == "nt":
+            # Descriptive names can push an otherwise ordinary lab folder past
+            # MAX_PATH on Windows PCs without the long-path policy enabled.
+            base_dir = os.path.abspath(base_dir)
+            longest = os.path.join(base_dir, prefix + "xxxxxxxx", "D1", "Freq4.validity.bin")
+            if len(longest) >= 248 and not base_dir.startswith("\\\\?\\"):
+                if base_dir.startswith("\\\\"):
+                    base_dir = "\\\\?\\UNC\\" + base_dir[2:]
+                else:
+                    base_dir = "\\\\?\\" + base_dir
+        root = tempfile.mkdtemp(prefix=prefix, dir=base_dir)
         self.session_dir = os.path.join(root, "D1")
         self._freqs = frequencies
+        self._start_settings = {
+            "tone_frequencies_hz": frequencies,
+            "tx_mask": None if channel_enable is None else channel_enable & 15,
+            "rx_mask": None if channel_enable is None else (channel_enable >> 4) & 15,
+            "raw_adc_enabled": None if channel_enable is None else bool(channel_enable & 0x100),
+            "lpf_cutoff_hz": lpf_hz,
+            "cic_decimation": cic_rate,
+        }
         self._decim = decim
         self._gcount = 0
         self._start_wall = time.time()
@@ -279,6 +335,7 @@ class ZiBinRecorder:
                         "columns": COLUMNS, "dtype": ">f8"},
             "recorded_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self._start_wall)),
             "decimation": self._decim,
+            "settings_at_start": self._start_settings,
             "recording": recording,
             "channels": {
                 str(ch): {"file": f"Freq{ch + 1}.ziBin", "records": count,

@@ -1,0 +1,7 @@
+ipaddr=192.168.0.80
+serverip=192.168.0.200
+netmask=255.255.255.0
+netretry=no
+tftptimeout=1000
+tftptimeoutcountmax=3
+uenvcmd=if tftpboot 0x10000000 image.ub; then bootm 0x10000000; fi; echo Continuing with SD boot

@@ -159,6 +159,11 @@ Key components:
 
 ## Host software
 
+For daily Windows use, extract the portable Windows package and open
+**Impedance Analyzer.exe**. The application connects over Ethernet and checks
+the converters at startup. The [operator quick-start](docs/guides/operator-quickstart.md)
+covers the one-time bench setup and first measurement.
+
 The host application does not require the instrument to be present, so the
 interface can be explored on its own. From the `pc/` directory:
 

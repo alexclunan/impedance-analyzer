@@ -108,7 +108,7 @@ class DacInitTrackerTests(unittest.TestCase):
     def test_short_text_names_the_next_step(self):
         self.assertEqual(self.t.short_text, "")
         self.t.on_reset_command()
-        self.assertEqual(self.t.short_text, "⚠ DAC in reset: ▶ Start, then ① Initialize")
+        self.assertEqual(self.t.short_text, "⚠ DAC in reset: press ① Initialize")
         self.poll(RUNNING, 0x00)
         self.assertEqual(self.t.short_text, "⚠ DAC needs ① Initialize")
         self.t.on_init_result(GOOD_INIT)

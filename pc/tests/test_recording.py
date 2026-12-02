@@ -1,7 +1,9 @@
 """Run from pc/: python -B -m unittest discover -s tests -v (NumPy only)."""
 
 import json
+import os
 from pathlib import Path
+import shutil
 import tempfile
 import threading
 import unittest
@@ -100,6 +102,58 @@ class RecorderTests(unittest.TestCase):
     @staticmethod
     def meta(r):
         return json.loads((Path(r.session_dir) / "meta.json").read_text())
+
+    def test_folder_uses_active_tones_cutoff_adc_and_decimation(self):
+        r = self.recorder()
+        freqs = {0: 1012500., 1: 500000., 2: 5e6, 3: 12.5e6}
+        # CH0 drives and measures, CH1 drives only, CH3 measures only.
+        options = dict(channel_enable=0x193, lpf_hz=250.25, decim=4)
+        d = Path(r.start(self.tmp.name, freqs, **options))
+        r.stop()
+        self.assertEqual(d.name, "D1")
+        self.assertRegex(d.parent.name,
+                         r"^iza_\d{8}_\d{6}_ch0-1\.0125MHz_tx1-500kHz_rx3-12\.5MHz_"
+                         r"ADC_LPF-250\.25Hz_div4_[a-z0-9_]+$")
+        config = self.meta(r)["settings_at_start"]
+        self.assertEqual(config["lpf_cutoff_hz"], 250.25)
+        self.assertEqual(config["tone_frequencies_hz"]["0"], 1012500.)
+        self.assertEqual((config["tx_mask"], config["rx_mask"]), (3, 9))
+        self.assertTrue(config["raw_adc_enabled"])
+        other = Path(r.start(self.tmp.name, freqs, **options))
+        r.stop()
+        self.assertNotEqual(d.parent, other.parent)
+
+    def test_raw_adc_only_and_unavailable_settings(self):
+        r = self.recorder()
+        raw = Path(r.start(self.tmp.name, channel_enable=0x100))
+        r.stop()
+        self.assertIn("_no-tones_ADC_LPF-unknown_", raw.parent.name)
+        unknown = Path(r.start(self.tmp.name))
+        r.stop()
+        self.assertIn("_tones-unknown_LPF-unknown_", unknown.parent.name)
+        self.assertIsNone(self.meta(r)["settings_at_start"]["rx_mask"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended-length path")
+    def test_descriptive_name_under_a_deep_windows_destination(self):
+        base = Path(self.tmp.name)
+        while len(str(base)) < 165:
+            base /= "calibration-trials"
+        base.mkdir(parents=True, exist_ok=True)
+        r = self.recorder()
+        d = Path(r.start(base, {ch: 199987500. for ch in range(4)},
+                         channel_enable=0x1ff, lpf_hz=10000.))
+        try:
+            r.on_batch(batch(mask=31))
+            r.stop()
+            self.assertIsNone(r.error)
+            for ch in range(4):
+                path = d / f"Freq{ch + 1}.validity.bin"
+                self.assertGreater(len(str(path)), 260)
+                self.assertEqual(path.stat().st_size, 8)
+        finally:
+            # The extended version also lets cleanup reach every child.
+            r.stop()
+            shutil.rmtree(d.parent)
 
     def test_legacy_rows_and_validity_alignment_across_batches(self):
         r = self.recorder()

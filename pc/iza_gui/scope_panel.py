@@ -1,7 +1,7 @@
 """scope_panel.py — live pyqtgraph scope with LabOne-style customization.
 
-Ported from iza_plotter.py: a magnitude/value plot, a phase plot, and (when the
-raw-ADC monitor is enabled) an ADC time series + live dBFS spectrum.  Adds:
+Four channel columns share a time axis, with value above phase. The optional
+raw-ADC time series and dBFS spectrum span the width below them. Controls:
   * value select — Magnitude / X (in-phase) / Y (quadrature)
   * per-channel show/hide, normalize, lin/log Y, adjustable time window + decimation
   * two draggable cursors with a delta readout
@@ -17,7 +17,6 @@ from pyqtgraph.Qt import QtCore, QtWidgets
 import iza_packet as izp
 from . import data_stream as ds
 from . import theme
-from .widgets import labeled_row
 
 TARGET_PTS = 4000           # points per trace the auto-decimator aims for
                             # (a screen shows ~1-2k px wide; more just burns CPU)
@@ -31,10 +30,10 @@ class _PlotPopout(QtWidgets.QWidget):
     """A standalone window that hosts one relocated PlotItem. The plot keeps
     updating live because redraw() writes to its curves regardless of which
     scene shows them. Closing the window returns the plot to the main stack."""
-    closed = QtCore.Signal(str)
+    closed = QtCore.Signal(object)
 
-    def __init__(self, key, title):
-        super().__init__()
+    def __init__(self, key, title, parent):
+        super().__init__(parent, QtCore.Qt.Window)
         self._key = key
         self.setWindowTitle(title)
         self.resize(860, 480)
@@ -52,9 +51,6 @@ class ScopePanel(QtWidgets.QWidget):
     # plot stack, in display order: (key, checkbox label)
     _PLOT_KEYS = [("mag", "Magnitude"), ("phase", "Phase"),
                   ("adc", "Raw ADC"), ("fft", "Spectrum")]
-
-    # a scope show-channel checkbox was toggled by the user
-    channel_show_changed = QtCore.Signal(int, bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -82,10 +78,6 @@ class ScopePanel(QtWidgets.QWidget):
         self._fs_full = 200e3
         self._last_fft_t = 0.0
 
-        # curve handles
-        self.c_val = {}
-        self.c_ph = {}
-        self.c_adc = None
         self.c_math = None
 
         self._build_ui()
@@ -95,29 +87,44 @@ class ScopePanel(QtWidgets.QWidget):
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(4)
-        root.addWidget(self._build_controls())
+        # Keep the wide shared control bar reachable on lab laptops while the
+        # plot grid uses the available screen width.
+        controls = self._build_controls()
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidget(controls)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        scroll.setFixedHeight(controls.sizeHint().height() +
+                              scroll.horizontalScrollBar().sizeHint().height())
+        root.addWidget(scroll)
 
         self.glw = pg.GraphicsLayoutWidget()
         root.addWidget(self.glw, 1)
 
-        self.p_val = self.glw.addPlot(row=0, col=0, title="Magnitude")
-        self.p_val.showGrid(x=True, y=True, alpha=0.3)
-        self.p_val.setDownsampling(auto=True)
-        self.p_val.setClipToView(True)
-        self.p_val.addLegend()
-        self.c_or = pg.ScatterPlotItem(size=8, pen=None,
-                                       brush=pg.mkBrush(*theme.BAD_RGB(), 220))
-        self.p_val.addItem(self.c_or)
-        # trigger-event markers (Plan 07): down-triangles at the leading-peak
-        # time, bright for a fire (classification passed), dim for a candidate.
-        self._trig_ev = []          # list of (peak_ts_counter, passed_bool)
-        self.c_trig = pg.ScatterPlotItem(size=13, symbol="t1", pen=None)
-        # ignoreBounds: markers are pinned to the top of the view, so they must
-        # NOT feed the y-autorange (else the axis stretches to a floating marker
-        # and crushes the real trace to an unreadable sliver).
-        self.p_val.addItem(self.c_trig, ignoreBounds=True)
-        # trigger-threshold overlay: baseline and baseline±arm-threshold on the
-        # amplitude channel, so the user can see which peaks would arm a trigger.
+        self.p_val, self.p_ph = [], []
+        self.c_val, self.c_ph, self.c_or = [], [], []
+        for ch in range(izp.NDEMOD):
+            value = pg.PlotItem()
+            phase = pg.PlotItem(title=f"Ch {ch} · Phase (°)")
+            pen = pg.mkPen(theme.channel_color(ch), width=1)
+            self.p_val.append(value)
+            self.p_ph.append(phase)
+            self.c_val.append(value.plot(pen=pen))
+            self.c_ph.append(phase.plot(pen=pen))
+            over = pg.PlotDataItem(pen=None, symbol="o", symbolSize=7,
+                                   symbolPen=None, symbolBrush=pg.mkBrush(*theme.BAD_RGB(), 220))
+            value.addItem(over, ignoreBounds=True)
+            self.c_or.append(over)
+        self._retitle()
+
+        # Mark trigger events and thresholds on the selected amplitude channel.
+        self._trig_ev = []
+        self.c_trig = []
+        for plot in self.p_val:
+            markers = pg.ScatterPlotItem(size=13, symbol="t1", pen=None)
+            plot.getViewBox().addItem(markers, ignoreBounds=True)
+            self.c_trig.append(markers)
         self._trig_overlay = {"ch": 0, "thr": 0, "mindiff": 0, "show": False}
         self.thr_base = pg.InfiniteLine(
             angle=0, movable=False,
@@ -128,62 +135,56 @@ class ScopePanel(QtWidgets.QWidget):
         self.thr_lo = pg.InfiniteLine(
             angle=0, movable=False,
             pen=pg.mkPen(theme.WARN, style=QtCore.Qt.DashLine))
-        for _l in (self.thr_base, self.thr_hi, self.thr_lo):
-            _l.setVisible(False)
-            self.p_val.addItem(_l, ignoreBounds=True)
-        self.cur1 = pg.InfiniteLine(angle=90, movable=True,
-                                    pen=pg.mkPen(theme.ACCENT, style=QtCore.Qt.DashLine))
-        self.cur2 = pg.InfiniteLine(angle=90, movable=True,
-                                    pen=pg.mkPen(theme.WARN, style=QtCore.Qt.DashLine))
-        for c in (self.cur1, self.cur2):
-            c.setVisible(False)
-            c.sigPositionChanged.connect(self._update_cursor_readout)
-            self.p_val.addItem(c)
+        self.trigger_items = (self.thr_base, self.thr_hi, self.thr_lo)
+        for item in self.trigger_items:
+            self.p_val[0].getViewBox().addItem(item, ignoreBounds=True)
+        self._draw_overlay()
 
-        self.p_ph = self.glw.addPlot(row=1, col=0, title="Phase (deg)")
-        self.p_ph.showGrid(x=True, y=True, alpha=0.3)
-        self.p_ph.setDownsampling(auto=True)
-        self.p_ph.setClipToView(True)
-        self.p_ph.setXLink(self.p_val)
-
-        self.p_adc = self.glw.addPlot(row=2, col=0,
-                                      title="Raw input samples (ADC)")
-        self.p_adc.showGrid(x=True, y=True, alpha=0.3)
-        self.p_adc.setDownsampling(auto=True)
-        self.p_adc.setClipToView(True)
-        self.p_adc.setXLink(self.p_val)
-
-        self.p_fft = self.glw.addPlot(row=3, col=0,
-                                      title="Input spectrum (dBFS)")
-        self.p_fft.showGrid(x=True, y=True, alpha=0.3)
+        self.p_adc = pg.PlotItem(title="Raw input samples (ADC)")
+        self.c_adc = self.p_adc.plot(pen=pg.mkPen(theme.ADC_COLOR, width=1))
+        self.p_fft = pg.PlotItem(title="Input spectrum (dBFS)")
         self.p_fft.setLabel("bottom", "frequency", units="Hz")
         self.p_fft.setLabel("left", "dBFS")
         self.p_fft.setYRange(-140, 5)
         self.c_fft = self.p_fft.plot(pen=pg.mkPen(theme.FFT_COLOR, width=1))
 
-        # registry for show/hide + pop-out (keys match self._PLOT_KEYS)
-        self._plotdefs = [("mag", self.p_val, "Magnitude"),
-                          ("phase", self.p_ph, "Phase (deg)"),
-                          ("adc", self.p_adc, "Raw input samples (ADC)"),
-                          ("fft", self.p_fft, "Input spectrum")]
-        self._popouts = {}
-        self._relayout()            # apply the default visible set (mag + phase)
+        self.time_plots = [*self.p_val, *self.p_ph, self.p_adc]
+        self.cursors = [[], []]
+        for plot in self.time_plots:
+            plot.setDownsampling(auto=True)
+            plot.setClipToView(True)
+            plot.setXRange(-self.window_s, 0, padding=0)
+            plot.getViewBox().sigXRangeChanged.connect(self._on_xrange)
+            for index, color in enumerate((theme.ACCENT, theme.WARN)):
+                cursor = pg.InfiniteLine(angle=90, movable=True,
+                                         pen=pg.mkPen(color, style=QtCore.Qt.DashLine))
+                cursor.hide()
+                plot.addItem(cursor, ignoreBounds=True)
+                self.cursors[index].append(cursor)
+                cursor.sigPositionChanged.connect(
+                    lambda line, index=index: self._move_cursor(index, line.value()))
+        for plot in [*self.time_plots, self.p_fft]:
+            plot.showGrid(x=True, y=True, alpha=0.3)
 
-        # default mouse mode: wheel/drag zooms time only, Y stays automatic
+        self._tiles = {**{("mag", ch): p for ch, p in enumerate(self.p_val)},
+                       **{("phase", ch): p for ch, p in enumerate(self.p_ph)},
+                       ("adc", None): self.p_adc, ("fft", None): self.p_fft}
+        self._popouts = {}
+        self._update_expand_choices()
+        self._relayout()
         self._apply_mouse_mode()
-        self.p_val.getViewBox().sigXRangeChanged.connect(self._on_xrange)
 
     def _build_controls(self):
         bar = QtWidgets.QWidget()
         rows = QtWidgets.QVBoxLayout(bar)
         rows.setContentsMargins(0, 0, 0, 0)
         rows.setSpacing(2)
-        lay = QtWidgets.QHBoxLayout()
-        lay.setSpacing(10)
-        lay2 = QtWidgets.QHBoxLayout()
-        lay2.setSpacing(10)
-        rows.addLayout(lay)
-        rows.addLayout(lay2)
+        lay = QtWidgets.QHBoxLayout()       # value and channel choices
+        time_row = QtWidgets.QHBoxLayout()  # time base and zoom
+        lay2 = QtWidgets.QHBoxLayout()      # cursors and math
+        for row in (lay, time_row, lay2):
+            row.setSpacing(10)
+            rows.addLayout(row)
 
         # ---- row 1: run/pause, what to plot, time base, channels ----
         self.btn_pause = QtWidgets.QPushButton("⏸ Pause")
@@ -197,7 +198,7 @@ class ScopePanel(QtWidgets.QWidget):
         self.cmb_content = QtWidgets.QComboBox()
         self.cmb_content.addItems(["Magnitude", "X (in-phase)", "Y (quadrature)"])
         self.cmb_content.setToolTip(
-            "What the top plot shows for each measurement channel:\n"
+            "What the value tile shows for each measurement channel:\n"
             "• Magnitude — signal strength |R|\n"
             "• X — the in-phase (real) component, |R|·cos(phase)\n"
             "• Y — the quadrature (imaginary) component, |R|·sin(phase)")
@@ -208,11 +209,11 @@ class ScopePanel(QtWidgets.QWidget):
         self.chk_norm = QtWidgets.QCheckBox("Normalize")
         self.chk_norm.setToolTip("Rescale each trace to fill 0…1 so traces "
                                  "with very different levels are comparable")
+        self.chk_norm.toggled.connect(self._retitle)
         lay.addWidget(self.chk_norm)
         self.chk_log = QtWidgets.QCheckBox("Log Y")
-        self.chk_log.setToolTip("Logarithmic vertical axis on the top plot")
-        self.chk_log.toggled.connect(
-            lambda on: self.p_val.setLogMode(False, on))
+        self.chk_log.setToolTip("Logarithmic vertical axis on every value tile")
+        self.chk_log.toggled.connect(self._set_log_mode)
         lay.addWidget(self.chk_log)
 
         self.chk_counts = QtWidgets.QCheckBox("Counts")
@@ -232,8 +233,8 @@ class ScopePanel(QtWidgets.QWidget):
             "buffers always cover this span; decimation adapts to keep the "
             "point count manageable.")
         self.spin_win.valueChanged.connect(self._on_window_changed)
-        lay.addWidget(QtWidgets.QLabel("Time window:"))
-        lay.addWidget(self.spin_win)
+        time_row.addWidget(QtWidgets.QLabel("Time window:"))
+        time_row.addWidget(self.spin_win)
 
         self.chk_dec_auto = QtWidgets.QCheckBox("Auto")
         self.chk_dec_auto.setChecked(True)
@@ -250,9 +251,9 @@ class ScopePanel(QtWidgets.QWidget):
             "decimation, very low values on long windows are capped at "
             "%d points per trace — the held span shrinks." % SAFETY_PTS)
         self.spin_dec.valueChanged.connect(self._on_dec_changed)
-        lay.addWidget(QtWidgets.QLabel("Plot every:"))
-        lay.addWidget(self.spin_dec)
-        lay.addWidget(self.chk_dec_auto)
+        time_row.addWidget(QtWidgets.QLabel("Plot every:"))
+        time_row.addWidget(self.spin_dec)
+        time_row.addWidget(self.chk_dec_auto)
 
         lay.addWidget(QtWidgets.QLabel("Show channels:"))
         self.ch_show = []
@@ -260,18 +261,15 @@ class ScopePanel(QtWidgets.QWidget):
             chk = QtWidgets.QCheckBox(str(ch))
             chk.setChecked(True)
             chk.setToolTip(
-                f"Show measurement channel {ch} — also enables/disables "
-                f"receiving this channel from the board (saves bandwidth "
-                f"when unchecked)")
+                f"Show channel {ch} on the scope. Recording continues for "
+                "every channel enabled under Measure tones.")
             chk.toggled.connect(self._apply_visibility)
-            chk.toggled.connect(
-                lambda on, ch=ch: self.channel_show_changed.emit(ch, on))
             self.ch_show.append(chk)
             lay.addWidget(chk)
         lay.addStretch(1)
 
         # ---- row 2: zoom behaviour, cursors, math ----
-        lay2.addWidget(QtWidgets.QLabel("Mouse zoom:"))
+        time_row.addWidget(QtWidgets.QLabel("Mouse zoom:"))
         self.chk_zoom_x = QtWidgets.QCheckBox("X (time)")
         self.chk_zoom_x.setChecked(True)
         self.chk_zoom_x.setToolTip(
@@ -285,32 +283,33 @@ class ScopePanel(QtWidgets.QWidget):
             "an axis' numbers always zooms just that axis.")
         self.chk_zoom_x.toggled.connect(self._apply_mouse_mode)
         self.chk_zoom_y.toggled.connect(self._apply_mouse_mode)
-        lay2.addWidget(self.chk_zoom_x)
-        lay2.addWidget(self.chk_zoom_y)
+        time_row.addWidget(self.chk_zoom_x)
+        time_row.addWidget(self.chk_zoom_y)
 
         btn_fit = QtWidgets.QPushButton("Fit Y")
         btn_fit.setToolTip("Re-enable automatic vertical scaling on all "
                            "plots (after a manual Y zoom)")
         btn_fit.clicked.connect(self._fit_y)
-        lay2.addWidget(btn_fit)
+        time_row.addWidget(btn_fit)
 
         btn_flush = QtWidgets.QPushButton("Clear data")
         btn_flush.setToolTip(
             "Discard all buffered trace history (useful after a channel or "
             "carrier change leaves stale/garbage points in the window)")
         btn_flush.clicked.connect(self._clear_data)
-        lay2.addWidget(btn_flush)
+        time_row.addWidget(btn_flush)
 
         self.chk_follow = QtWidgets.QCheckBox("Follow")
         self.chk_follow.setChecked(True)
         self.chk_follow.setToolTip(
             "Keep the view scrolled to the newest data. Dragging back in "
             "time releases it; re-check to snap back to live.")
-        lay2.addWidget(self.chk_follow)
+        time_row.addWidget(self.chk_follow)
+        time_row.addStretch(1)
 
         self.chk_cursors = QtWidgets.QCheckBox("Cursors")
         self.chk_cursors.setToolTip(
-            "Show two draggable time cursors on the top plot with a "
+            "Show two shared draggable time cursors on all time plots with a "
             "time-difference readout")
         self.chk_cursors.toggled.connect(self._toggle_cursors)
         lay2.addWidget(self.chk_cursors)
@@ -331,7 +330,7 @@ class ScopePanel(QtWidgets.QWidget):
         for cb in (self.math_a, self.math_b):
             cb.addItems(["0", "1", "2", "3"])
         btn_add = QtWidgets.QPushButton("Add")
-        btn_add.setToolTip("Add/update the math trace on the top plot")
+        btn_add.setToolTip("Add/update the math trace on channel A's value tile")
         btn_add.clicked.connect(self._set_math)
         btn_clr = QtWidgets.QPushButton("Clear")
         btn_clr.setToolTip("Remove the math trace")
@@ -366,8 +365,7 @@ class ScopePanel(QtWidgets.QWidget):
         lay3.addSpacing(16)
         lay3.addWidget(QtWidgets.QLabel("Expand:"))
         self.cmb_expand = QtWidgets.QComboBox()
-        self.cmb_expand.addItems([label for _, label in self._PLOT_KEYS])
-        self.cmb_expand.setToolTip("Choose a plot to open in its own window")
+        self.cmb_expand.setToolTip("Choose a tile to open in its own window")
         lay3.addWidget(self.cmb_expand)
         btn_pop = QtWidgets.QPushButton("Pop out ⧉")
         btn_pop.setToolTip(
@@ -418,15 +416,14 @@ class ScopePanel(QtWidgets.QWidget):
     def _apply_mouse_mode(self):
         zx = self.chk_zoom_x.isChecked()
         zy = self.chk_zoom_y.isChecked()
-        for p in (self.p_val, self.p_ph, self.p_adc):
+        for p in [*self.time_plots, self.p_fft]:
             p.getViewBox().setMouseEnabled(x=zx, y=zy)
-        self.p_fft.getViewBox().setMouseEnabled(x=zx, y=zy)
 
     def _fit_y(self):
-        for p in (self.p_val, self.p_ph, self.p_adc, self.p_fft):
+        for p in [*self.time_plots, self.p_fft]:
             p.enableAutoRange(axis="y")
 
-    def _clear_data(self):
+    def _clear_data(self, *, fit=True):
         """Flush all rolling buffers (keeps the layout/channel setup)."""
         self.t = np.empty(0)
         self.orf = np.empty(0, dtype=np.uint8)
@@ -436,19 +433,26 @@ class ScopePanel(QtWidgets.QWidget):
             self.mag[ch] = np.empty(0)
             self.phr[ch] = np.empty(0)
         self.t0_ts = None
-        for ch, c in self.c_val.items():
+        for c in [*self.c_val, *self.c_ph, *self.c_or, self.c_adc, self.c_fft]:
             c.setData([], [])
-        for c in self.c_ph.values():
-            c.setData([], [])
-        if self.c_adc is not None:
-            self.c_adc.setData([], [])
-        self.c_fft.setData([], [])
-        self.c_or.setData([], [])
         self._trig_ev = []
-        self.c_trig.setData([], [])
+        for markers in self.c_trig:
+            markers.setData([], [])
+        self._draw_overlay()
         if self.c_math is not None:
             self.c_math.setData([], [])
-        self._fit_y()
+        if fit:
+            self._fit_y()
+
+    def _set_time_range(self, lo, hi):
+        # pyqtgraph's setXLink aligns screen coordinates, which need not
+        # coincide across columns, the full-width ADC plot, or pop-outs.
+        self._prog_range = True
+        try:
+            for plot in self.time_plots:
+                plot.setXRange(lo, hi, padding=0)
+        finally:
+            self._prog_range = False
 
     def _on_xrange(self, _vb, rng):
         """User changed the time axis: a zoom updates the time window (and we
@@ -458,6 +462,7 @@ class ScopePanel(QtWidgets.QWidget):
         span = float(rng[1] - rng[0])
         if span <= 0:
             return
+        self._set_time_range(*rng)
         if abs(span - self.window_s) / self.window_s > 0.01:
             # zoom: adopt the new span as the time window
             self.window_s = max(0.1, min(60.0, span))
@@ -469,52 +474,67 @@ class ScopePanel(QtWidgets.QWidget):
             # pan away from the live edge: stop following
             self.chk_follow.setChecked(False)
 
-    def set_show(self, ch, on):
-        """Reflect the board's channel state without emitting a command."""
-        if self.ch_show[ch].isChecked() == on:
-            return
-        self.ch_show[ch].blockSignals(True)
-        self.ch_show[ch].setChecked(on)
-        self.ch_show[ch].blockSignals(False)
-        self._apply_visibility()
-
     # --------------------------------------------------------------- layout
     def _content_name(self):
         return ["Magnitude", "X", "Y"][self.cmb_content.currentIndex()]
 
     def _retitle(self):
-        self.p_val.setTitle(self._content_name()
-                            + (" (normalized)" if self.chk_norm.isChecked() else ""))
+        value = self._content_name()
+        suffix = " (norm.)" if self.chk_norm.isChecked() else ""
+        for ch, plot in enumerate(self.p_val):
+            plot.setTitle(f"Ch {ch} · {value}{suffix}")
+        if hasattr(self, "_tiles"):
+            self._update_expand_choices()
+
+    def _set_log_mode(self, on):
+        for plot in self.p_val:
+            plot.setLogMode(False, on)
 
     # ------------------------------------------------------ plot show/pop-out
-    def _relayout(self, *_):
-        """Re-pack the plot stack with only the checked, non-popped plots."""
-        if not hasattr(self, "_plotdefs"):
-            return
-        self.glw.clear()
-        r = 0
-        for key, plot, _title in self._plotdefs:
-            if key in self._popouts or not self.plot_chk[key].isChecked():
-                continue
-            self.glw.addItem(plot, row=r, col=0)
-            r += 1
+    def _update_expand_choices(self):
+        for index, ((group, ch), plot) in enumerate(self._tiles.items()):
+            title = (plot.titleLabel.text if ch is not None
+                     else dict(self._PLOT_KEYS)[group])
+            if index == self.cmb_expand.count():
+                self.cmb_expand.addItem(title)
+            else:
+                self.cmb_expand.setItemText(index, title)
+            if (group, ch) in self._popouts:
+                self._popouts[group, ch].setWindowTitle(f"iza — {title}")
 
-    def _plot_by_key(self, key):
-        for k, plot, title in self._plotdefs:
-            if k == key:
-                return plot, title
-        return None, None
+    def _relayout(self, *_):
+        """Lay out visible channels in matching value and phase columns."""
+        self.glw.clear()
+        channels = [ch for ch, chk in enumerate(self.ch_show)
+                    if chk.isChecked() and (self.chan_mask is None or ch in self.demod)]
+        groups = [group for group, _ in self._PLOT_KEYS if self.plot_chk[group].isChecked()]
+        choices = []
+        for index, (key, plot) in enumerate(self._tiles.items()):
+            group, ch = key
+            visible = group in groups and (ch is None or ch in channels)
+            self.cmb_expand.model().item(index).setEnabled(visible)
+            if visible:
+                choices.append(index)
+            if key in self._popouts:
+                self._popouts[key].setVisible(visible)
+            elif visible:
+                col = channels.index(ch) if ch is not None else 0
+                span = max(1, len(channels)) if ch is None else 1
+                self.glw.addItem(plot, row=groups.index(group), col=col, colspan=span)
+        if self.cmb_expand.currentIndex() not in choices:
+            self.cmb_expand.setCurrentIndex(choices[0] if choices else -1)
 
     def _popout_selected(self, *_):
-        key = self._PLOT_KEYS[self.cmb_expand.currentIndex()][0]
+        index = self.cmb_expand.currentIndex()
+        if index < 0 or not self.cmb_expand.model().item(index).isEnabled():
+            return
+        key = list(self._tiles)[index]
         if key in self._popouts:
             self._popouts[key].raise_()
             self._popouts[key].activateWindow()
             return
-        plot, title = self._plot_by_key(key)
-        if plot is None:
-            return
-        win = _PlotPopout(key, f"iza — {title}")
+        plot = self._tiles[key]
+        win = _PlotPopout(key, f"iza — {self.cmb_expand.currentText()}", self)
         win.closed.connect(self._reclaim_popout)
         self._popouts[key] = win
         self._relayout()                 # remove it from the docked stack
@@ -525,68 +545,36 @@ class ScopePanel(QtWidgets.QWidget):
         win = self._popouts.pop(key, None)
         if win is None:
             return
-        plot, _title = self._plot_by_key(key)
-        try:
-            win.glw.removeItem(plot)
-        except Exception:
-            pass
+        win.glw.removeItem(self._tiles[key])
+        win.deleteLater()
         self._relayout()                 # dock it back into the stack
 
-    def _reset_layout(self, chan_mask):
-        # drop old curves
-        for d in (self.c_val, self.c_ph):
-            for c in d.values():
-                self.p_val.removeItem(c) if d is self.c_val else self.p_ph.removeItem(c)
-        self.c_val, self.c_ph = {}, {}
-        if self.c_adc is not None:
-            self.p_adc.removeItem(self.c_adc)
-            self.c_adc = None
-        self._clear_math()
+    def close_popouts(self):
+        for window in list(self._popouts.values()):
+            window.close()
 
+    def _reset_layout(self, chan_mask):
+        self._clear_data(fit=False)
         self.chan_mask = chan_mask
         self.demod = izp.demod_list(chan_mask)
         self.have_adc = izp.adc_enabled(chan_mask)
-        self.t = np.empty(0)
-        self.orf = np.empty(0, dtype=np.uint8)
-        self.adc = np.empty(0)
-        self.adc_full = np.empty(0)
-        self.mag, self.phr = {}, {}
-        self.t0_ts = None
-
-        for ch in self.demod:
-            col = theme.channel_color(ch)
-            self.c_val[ch] = self.p_val.plot(pen=pg.mkPen(col, width=1), name=f"ch{ch}")
-            self.c_ph[ch] = self.p_ph.plot(pen=pg.mkPen(col, width=1))
-            self.mag[ch] = np.empty(0)
-            self.phr[ch] = np.empty(0)
-        if self.have_adc:
-            self.c_adc = self.p_adc.plot(pen=pg.mkPen(theme.ADC_COLOR, width=1))
-            self.p_adc.setTitle("Raw input samples (ADC)")
-            self.p_fft.setTitle("Input spectrum (dBFS)")
-        else:
-            self.p_adc.setTitle("Raw input samples — enable “stream raw input "
-                                "samples” in Signal Input to see this")
-            self.p_fft.setTitle("Input spectrum — enable “stream raw input "
-                                "samples” in Signal Input to see this")
+        self.mag = {ch: np.empty(0) for ch in self.demod}
+        self.phr = {ch: np.empty(0) for ch in self.demod}
+        self.p_fft.setTitle("Input spectrum (dBFS)")
 
         # the ADC + spectrum plots only make sense when raw input is streaming:
         # enable/auto-show them with the ADC monitor, hide them otherwise.
         for key in ("adc", "fft"):
             chk = self.plot_chk[key]
             chk.blockSignals(True)
-            chk.setEnabled(self.have_adc)
-            chk.setChecked(self.have_adc)
+            if chk.isEnabled() != self.have_adc:
+                chk.setEnabled(self.have_adc)
+                chk.setChecked(self.have_adc)
             chk.blockSignals(False)
-        self._relayout()
         self._apply_visibility()
-        self._retitle()
 
     def _apply_visibility(self):
-        for ch in self.demod:
-            vis = self.ch_show[ch].isChecked()
-            if ch in self.c_val:
-                self.c_val[ch].setVisible(vis)
-                self.c_ph[ch].setVisible(vis)
+        self._relayout()
 
     # ---------------------------------------------------------------- ingest
     def on_batch(self, b):
@@ -633,43 +621,49 @@ class ScopePanel(QtWidgets.QWidget):
         """Record a trigger event so redraw() can mark it on the timeline."""
         import iza_ctrl
         passed = bool(evt.get("flags", 0) & iza_ctrl.EVF_PASS)
-        self._trig_ev.append((int(evt.get("peak_ts", 0)), passed))
+        self._trig_ev.append((int(evt.get("peak_ts", 0)), self._trig_overlay["ch"], passed))
         if len(self._trig_ev) > 1000:
             self._trig_ev = self._trig_ev[-1000:]
 
     def _draw_triggers(self, t_now):
         if not self._trig_ev or self.t0_ts is None:
-            self.c_trig.setData([], [])
             return
         fs = izp.PL_CLK_HZ
         t0 = float(self.t0_ts)
         t_min = t_now - self.window_s
-        vr = self.p_val.getViewBox().viewRange()[1]
-        y_top = vr[1] - 0.03 * (vr[1] - vr[0])
         # prune events older than the retained window
-        self._trig_ev = [(ts, p) for (ts, p) in self._trig_ev
-                         if (ts - t0) / fs >= t_min - 1.0]
-        spots = []
-        for ts, passed in self._trig_ev:
+        self._trig_ev = [event for event in self._trig_ev if (event[0] - t0) / fs >= t_min - 1.0]
+        spots = [[] for plot in self.p_val]
+        for ts, ch, passed in self._trig_ev:
             te = (ts - t0) / fs
             if te < t_min or te > t_now + 1e-6:
                 continue
+            lo, hi = self.p_val[ch].getViewBox().viewRange()[1]
             color = theme.ACCENT if passed else theme.TEXT_DIM
-            spots.append({"pos": (te, y_top), "brush": pg.mkBrush(color),
-                          "pen": None})
-        self.c_trig.setData(spots)
+            spots[ch].append({"pos": (te, hi - 0.03 * (hi - lo)), "brush": pg.mkBrush(color),
+                              "pen": None})
+        for markers, points in zip(self.c_trig, spots):
+            markers.setData(points)
 
     def _on_counts_toggle(self, _on):
         unit = ("counts (int32)" if self.chk_counts.isChecked()
                 else "fraction of full scale")
-        self.p_val.getAxis("left").setLabel(unit)
+        for plot in self.p_val:
+            plot.setLabel("left", unit)
         self._fit_y()
 
     def set_trigger_overlay(self, ch, thr_counts, mindiff_counts, show):
         """Called by the TriggerPanel: draw baseline±threshold guide lines on
         the amplitude channel so the user can see what would trigger."""
-        self._trig_overlay = {"ch": int(ch), "thr": int(thr_counts),
+        ch = int(ch)
+        previous = self._trig_overlay["ch"]
+        if ch != previous:
+            for item in self.trigger_items:
+                self.p_val[previous].getViewBox().removeItem(item)
+                self.p_val[ch].getViewBox().addItem(item, ignoreBounds=True)
+        self._trig_overlay = {"ch": ch, "thr": int(thr_counts),
                               "mindiff": int(mindiff_counts), "show": bool(show)}
+        self._draw_overlay()
 
     def _draw_overlay(self):
         ov = self._trig_overlay
@@ -692,7 +686,6 @@ class ScopePanel(QtWidgets.QWidget):
 
     def redraw(self):
         if self.t.size == 0:
-            self.c_trig.setData([], [])
             return
         # retention follows the time window: keep exactly one window's worth
         # of history (auto-decimation keeps the point count near TARGET_PTS);
@@ -705,27 +698,22 @@ class ScopePanel(QtWidgets.QWidget):
 
         # Buffers are now trimmed; if this tab isn't showing, skip all the
         # pyqtgraph setData/render work (the expensive part) until it is.
-        if not self.isVisible():
+        if not self.isVisible() and not any(w.isVisible() for w in self._popouts.values()):
             return
 
         content = self._content_name()
+        over = self.orf != 0
         for ch in self.demod:
+            if not self.ch_show[ch].isChecked():
+                continue
             y = self._value(ch, content)
             if self.chk_norm.isChecked():
                 y = _normalize(y)
             self.c_val[ch].setData(self.t, y)
             self.c_ph[ch].setData(self.t, np.degrees(self.phr[ch]))
+            self.c_or[ch].setData(self.t[over], y[over])
 
-        over = self.orf != 0
-        if self.demod and over.any():
-            y0 = self._value(self.demod[0], content)
-            if self.chk_norm.isChecked():
-                y0 = _normalize(y0)
-            self.c_or.setData(self.t[over], y0[over])
-        else:
-            self.c_or.setData([], [])
-
-        self._draw_math(content)
+        self._draw_math()
         self._draw_adc()
         self._draw_triggers(t_now)
         self._draw_overlay()
@@ -733,11 +721,7 @@ class ScopePanel(QtWidgets.QWidget):
 
         # follow mode: keep the linked time axes glued to the newest data
         if self.chk_follow.isChecked() and not self.paused:
-            self._prog_range = True
-            try:
-                self.p_val.setXRange(t_now - self.window_s, t_now, padding=0)
-            finally:
-                self._prog_range = False
+            self._set_time_range(t_now - self.window_s, t_now)
 
     def _apply_keep(self, keep):
         self.t = self.t[keep]
@@ -766,19 +750,19 @@ class ScopePanel(QtWidgets.QWidget):
         a = int(self.math_a.currentText())
         b = int(self.math_b.currentText())
         op = self.math_op.currentText()
+        self._clear_math()
         self.math_cfg = (a, op, b)
-        if self.c_math is None:
-            self.c_math = self.p_val.plot(pen=pg.mkPen(theme.MATH_COLOR, width=1,
-                                                       style=QtCore.Qt.DotLine),
-                                          name="math")
+        self.c_math = self.p_val[a].plot(pen=pg.mkPen(theme.MATH_COLOR, width=1,
+                                                      style=QtCore.Qt.DotLine),
+                                         name="math")
 
     def _clear_math(self):
-        self.math_cfg = None
         if self.c_math is not None:
-            self.p_val.removeItem(self.c_math)
+            self.p_val[self.math_cfg[0]].removeItem(self.c_math)
             self.c_math = None
+        self.math_cfg = None
 
-    def _draw_math(self, content):
+    def _draw_math(self):
         if self.math_cfg is None or self.c_math is None:
             return
         a, op, b = self.math_cfg
@@ -828,17 +812,25 @@ class ScopePanel(QtWidgets.QWidget):
     def _toggle_cursors(self, on):
         if on and self.t.size:
             span = self.t[-1] - self.t[0]
-            self.cur1.setPos(self.t[0] + span * 0.33)
-            self.cur2.setPos(self.t[0] + span * 0.66)
-        self.cur1.setVisible(on)
-        self.cur2.setVisible(on)
+            self._move_cursor(0, self.t[0] + span * 0.33)
+            self._move_cursor(1, self.t[0] + span * 0.66)
+        for lines in self.cursors:
+            for line in lines:
+                line.setVisible(on)
+        self._update_cursor_readout()
+
+    def _move_cursor(self, index, position):
+        for line in self.cursors[index]:
+            if line.value() != position:
+                with QtCore.QSignalBlocker(line):
+                    line.setPos(position)
         self._update_cursor_readout()
 
     def _update_cursor_readout(self):
         if not self.chk_cursors.isChecked():
             self.cursor_lbl.setText("")
             return
-        x1, x2 = self.cur1.value(), self.cur2.value()
+        x1, x2 = (lines[0].value() for lines in self.cursors)
         self.cursor_lbl.setText(
             f"c1={x1*1e3:.2f} ms  c2={x2*1e3:.2f} ms  Δ={abs(x2-x1)*1e3:.2f} ms"
             + (f"  (1/Δ={1.0/abs(x2-x1):.1f} Hz)" if x2 != x1 else ""))

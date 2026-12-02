@@ -1,34 +1,41 @@
 # Operator Quick-Start
 
-Get from a powered-off board to a live measurement, a recording, and an armed
-trigger. Assumes the board is flashed and on the network at `192.168.0.80`, and
-you have `petalinux_overlay/pc/` with Python 3 + `PySide6`/`pyqtgraph`/`numpy`.
+## Daily startup on Windows
 
-## 1. Power on and connect
-Power the board and confirm the link:
+1. Connect the analyzer's Ethernet cable to the prepared bench PC and power on the board.
+2. Open **Impedance Analyzer.exe** in the extracted Windows package. The application
+   waits for the board at `192.168.0.80`. The **control** light turns green when
+   the board answers over UDP.
+3. Wait for **Instrument ready** or **Connected to configured instrument** under
+   **Initialize DAC + ADC**. On a cold start the application releases reset,
+   initializes the converters and checks the DAC FIFO and ADC readback. Opening the
+   application during an existing measurement preserves its configuration.
+4. Set the frequencies and enable the measurement channels in **Control**. Open
+   **Scope** and confirm a green **data** light and a nonzero sample rate.
 
-```bash
-ssh -o StrictHostKeyChecking=no root@192.168.0.80 'uptime'
-```
+After **Stop / Reset**, click **Initialize DAC + ADC** to resume in the same
+window. If someone power-cycles the board while the application is open, click
+**Disconnect** then **Connect** to run the startup check again.
 
-`iza_replay` normally starts at boot; if not, start it on the board.
+## One-time bench setup
 
-## 2. Initialize (every startup, and after every Stop / Reset)
-The DAC and ADC output garbage until initialized after each power cycle. A
-**Stop / Reset** (or `iza_ctrl.py reset`) also wipes the DAC's setup, because
-holding the DAC in reset puts its registers back to power-on defaults. **Start**
-alone does not redo it. In the GUI, press **▶ Start**, then
-**① Initialize DAC + ADC**. The indicator under the button and the status bar
-warn whenever the DAC needs it. Equivalent CLI:
+- Extract the whole Windows ZIP into a local folder. Keep the executable and
+  its runtime folder together. A desktop shortcut can point to the executable.
+- Set the dedicated Windows Ethernet adapter to IPv4 address `192.168.0.200`
+  with subnet mask `255.255.255.0`. Leave its gateway and DNS blank. In
+  Windows, run `ncpa.cpl`, open the wired adapter's **Properties**, then
+  **Internet Protocol Version 4 (TCP/IPv4)**. Check the result with `ipconfig`.
+- A maintainer prepares a copy of the board's current working SD image once.
+  The prepared card restores the board address and starts the analyzer service
+  on every boot. Keep the original card as a backup. Follow the
+  [Ethernet boot and SD preparation guide](ethernet-boot.md).
+- For ordinary operation the board starts from its prepared card. For optional
+  network loading, the maintainer also places the matching prepared
+  `boot-image/image.ub` beside the executable and enables the SD card's TFTP
+  profile. Open the application **before** powering the board when the image
+  must come from the PC. A late PC can use the card's local fallback.
 
-```bash
-cd petalinux_overlay/pc
-python iza_ctrl.py --board 192.168.0.80 run       # release resets + run (also frees the DAC SPI)
-python iza_ctrl.py --board 192.168.0.80 dac-init   # AD9122 (2x interp) — needs 'run' first
-python iza_ctrl.py --board 192.168.0.80 adc-init   # AD9467
-```
-
-## 3. Set up the excitation and channels
+## Set up the excitation and channels
 Pick carrier(s) above 400 kHz on the 12.5 kHz grid by typing them into the tone
 **Frequency** boxes, which take Hz, kHz or MHz (`500k`, `1.5 MHz`, `2e6`). Then
 enable channels. The GUI's **Quick setup** / **Apply balanced setup** enables
@@ -42,8 +49,10 @@ python iza_ctrl.py --board 192.168.0.80 channels 0xF     # enable 4 demod channe
 python iza_ctrl.py --board 192.168.0.80 pga 12           # input gain (dB)
 ```
 
-## 4. Measure
-Launch the GUI and watch the **Scope** / **Numeric** tabs:
+## Developer launch from source
+
+From the repository's `pc` directory, `python iza_desktop.py` opens the same
+automatic startup flow as the packaged executable. For the manual interface:
 
 ```bash
 python -m iza_gui
@@ -51,13 +60,15 @@ python -m iza_gui
 
 Or use the CLI live plotter: `python iza_plotter.py --port 7100 --window 3`.
 
-## 5. Record
+## Record
 Choose a **Rec rate** in the connection bar — pick a preset (Full ~200 kHz down
-to ~200 Hz) or type any rate (e.g. `5 kHz`, `7500`) — and click **Record**. Files land in
-`iza_<timestamp>/D1/Freq<N>.ziBin` with a `meta.json`. Record raw ADC at full
-rate only (decimation aliases it). See `gui-user-guide.md`.
+to ~200 Hz) or type any rate (e.g. `5 kHz`, `7500`) — and click **Record**. The
+session folder includes the timestamp, active tones, LPF cutoff when known,
+and recording division. Find the files in `D1/Freq<N>.ziBin` alongside
+`meta.json`. Hiding a channel in Scope leaves its data in the recording.
+Record raw ADC at full rate to avoid aliasing. See the [GUI guide](gui-user-guide.md).
 
-## 6. Trigger (optional)
+## Triggering
 Arm soft (no-pin) first to tune thresholds while watching the event log, then
 switch to hardware. From the GUI **Triggering** tab, or CLI:
 
@@ -76,17 +87,30 @@ Disarm triggering (`trig-off`), stop recording, then `reset` for a clean stop
 python iza_ctrl.py --board 192.168.0.80 reset
 ```
 
-This leaves the DAC held in reset, so the next session needs `run` (**Start**)
-and then `dac-init` (**Initialize**) again.
+The next desktop launch prepares the converters again.
 
 ## Troubleshooting
-- **Garbage / no signal:** re-run `dac-init`/`adc-init`. They are needed after
-  every power cycle, and `dac-init` after every `reset` / Stop / Reset as well.
-  `dac-init` needs `run` first.
+- **Control light stays red.** Check board power, Ethernet link lights and
+  the PC's wired address. From PowerShell, `ping 192.168.0.80` tests basic
+  reachability. A ping reply with persistent control failure points to the
+  board service or its UDP port 7202. Check the prepared SD image and any
+  overlapping Wi-Fi or VPN route.
+- **Startup failed.** The System panel gives the failing check. Once the
+  converter board, power and link are connected, click **Initialize DAC + ADC**
+  to retry. Check for **Instrument ready** before measuring.
+- **Control green, data red.** Enable a measurement channel, confirm the board
+  sends to `192.168.0.200`, and close any other application using UDP 7100.
+  If Windows Firewall prompts, allow the analyzer on the bench adapter's network
+  profile. A lab administrator can scope an inbound UDP program rule for the
+  executable to local address `192.168.0.200` and remote address
+  `192.168.0.80`. Data uses local port 7100 and trigger events use 7203.
+  Optional TFTP also needs port 69 plus the server's negotiated UDP port.
+- **No signal after a reset.** Click **Initialize DAC + ADC** and wait for the
+  ready message. Confirm the measurement channel and tone frequency in Control.
 - **TX stuck at a DC level** (seen on the bench as about +3.35 V on SMA1 with
   the tones off, near-continuous ADC over-range and random demod phase): the DAC
-  is running with its power-on defaults after a reset. Press **Initialize**
-  (press **Start** first if the instrument is stopped).
+  can still be at its power-on defaults after a reset. Click **Initialize DAC +
+  ADC** and check the status under the button.
 - **Dropped samples warning:** lower the Rec rate or reduce plotted channels; the
   GUI drops UDP under heavy draw load on slow PCs.
 - **No response from board:** confirm `iza_replay` is running and the IP is right.

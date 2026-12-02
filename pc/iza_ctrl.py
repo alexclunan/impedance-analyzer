@@ -498,6 +498,9 @@ class IzaCtrl:
                 f"{FIR_NCOEF}; it streams NCOEF beats per commit and saturates "
                 f"past the end, so this would silently load the wrong filter. "
                 f"Use fir_design.loader_payload() to pad/validate.")
+        # A previous client or an interrupted upload may have left the strobe
+        # high. The loader sees the reset command only if the bit changes.
+        self._fir_tog = (self.reg_read(R_FIR_CMD) >> 31) & 1
         self._fir_cmd(FIR_OP_RESET)
         for c in coeffs:
             if not -32768 <= c <= 32767:

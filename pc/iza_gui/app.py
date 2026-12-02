@@ -56,6 +56,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.client = ControlClient(self)
         self.data = DataStream(self)
         self.recorder = ZiBinRecorder()
+        self._record_start_dir = None
         self._record_pending = False
         self._record_error_reported = None
         self._close_pending = False
@@ -244,11 +245,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.data.batch.connect(self.recorder.on_batch)   # undecimated feed
         self.data.stats.connect(self._on_stats)
 
-        # scope show-channel checkboxes drive the board's demod enables
-        self.scope.channel_show_changed.connect(
-            lambda ch, on: self.control.set_rx_enabled(ch, on)
-            if self.client.is_connected() else None)
-
         # trigger events -> scope markers + console line (the TriggerPanel wires
         # its own table/stats to the same signal)
         self.client.trigger_event.connect(self.scope.on_trigger)
@@ -294,6 +290,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_conn.setEnabled(not ok)
         self.btn_disc.setEnabled(ok)
         self.ip_edit.setEnabled(not ok)
+        if not ok and self._record_start_dir is not None:
+            self._cancel_record_start("Control link closed before recording started")
 
     def _on_status(self, regs):
         if not regs:
@@ -322,10 +320,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage("Control link up", 3000)
         self.control.apply_status(regs)
         self.led_ctrl.set_color(theme.GOOD)
-        # mirror the board's demod enables into the scope's show boxes
-        r2 = regs.get(2, 0)
-        for ch in range(4):
-            self.scope.set_show(ch, bool(r2 & (1 << (ch + 4))))
 
     def _on_dac_state(self, attention, short, reason):
         self.dac_warn.setText(short)
@@ -365,7 +359,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _refresh_recrates(self):
         """Rebuild the Rec-rate presets from the current CIC output rate, keeping
         whatever the user has typed. Called on open and at startup."""
-        native = current_output_hz()                 # 200 MHz / R
+        native = current_output_hz(self.client.ctrl)
         keep = self.cmb_recrate.currentText()
         items = []
         for n in self._RECRATE_FACTORS:
@@ -387,7 +381,7 @@ class MainWindow(QtWidgets.QMainWindow):
         the CIC output is capped to it (decim 1); otherwise the request is rounded
         to the nearest whole division. `capped` is True when the request was
         clamped. Full rate on blank/bad input."""
-        native = current_output_hz()                # CIC output = 200 MHz / R
+        native = current_output_hz(self.client.ctrl)
         txt = self.cmb_recrate.currentText().strip().lower()
         if not txt or txt.startswith("full"):
             return 1, native, False
@@ -401,42 +395,58 @@ class MainWindow(QtWidgets.QMainWindow):
         return decim, native / decim, False
 
     def _on_record(self, on):
-        if on:
-            base = QtWidgets.QFileDialog.getExistingDirectory(
-                self, "Choose where to save the recording session",
-                self.settings.value("record_dir", "", str))
-            if not base:
-                self.btn_rec.setChecked(False)
-                return
-            self.settings.setValue("record_dir", base)
-            decim, actual, capped = self._recrate_decim()
-            try:
-                d = self.recorder.start(base, self.control.current_freqs(), decim)
-            except Exception as exc:
-                self.btn_rec.blockSignals(True)
-                self.btn_rec.setChecked(False)
-                self.btn_rec.blockSignals(False)
-                self.statusBar().showMessage(f"Recording could not start: {exc}")
-                self.client.log.emit("err", f"Recording could not start: {exc}")
-                return
-            self._record_pending = True
-            self._record_error_reported = None
-            self.client.log.emit(
-                "ok", f"Recording relative differential admittance to {d}")
-            self.cmb_recrate.setEnabled(False)
-            self.btn_rec.setText("■ Stop rec")
-            rate = ("full rate" if decim == 1
-                    else f"~{actual:,.0f} Hz (1/{decim})")
-            if capped:
-                self.client.log.emit(
-                    "warn", f"record rate capped to the CIC output "
-                            f"(~{actual:,.0f} Hz) — it can't exceed 200 MHz / R.")
-            self.statusBar().showMessage(f"Recording ({rate}) to {d}", 5000)
-        else:
+        if not on:
             if self._record_pending:
                 self.recorder.stop(wait=False)
                 self.btn_rec.setEnabled(False)
                 self.btn_rec.setText("Saving…")
+            return
+        base = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Choose where to save the recording session",
+            self.settings.value("record_dir", "", str))
+        if not base:
+            self.btn_rec.setChecked(False)
+            return
+        self.settings.setValue("record_dir", base)
+        self._record_start_dir = base
+        self.cmb_recrate.setEnabled(False)
+        if self.client.is_connected():
+            self.btn_rec.setEnabled(False)
+            self.btn_rec.setText("Reading settings…")
+            self.client.submit("__record_settings__", lambda ctrl: ctrl.recording_settings())
+        else:
+            self._start_recording({})
+
+    def _cancel_record_start(self, message):
+        self._record_start_dir = None
+        self.btn_rec.setChecked(False)
+        self.btn_rec.setText("● Record")
+        self.btn_rec.setEnabled(True)
+        self.cmb_recrate.setEnabled(True)
+        self.statusBar().showMessage(message)
+        self.client.log.emit("err", message)
+
+    def _start_recording(self, settings):
+        base, self._record_start_dir = self._record_start_dir, None
+        if base is None:
+            return
+        decim, actual, capped = self._recrate_decim()
+        try:
+            d = self.recorder.start(base, decim=decim, **settings)
+        except Exception as exc:
+            self._cancel_record_start(f"Recording could not start: {exc}")
+            return
+        self._record_pending = True
+        self._record_error_reported = None
+        self.client.log.emit("ok", f"Recording relative differential admittance to {d}")
+        self.btn_rec.setText("■ Stop rec")
+        self.btn_rec.setEnabled(True)
+        rate = "full rate" if decim == 1 else f"~{actual:,.0f} Hz (1/{decim})"
+        if capped:
+            self.client.log.emit(
+                "warn", f"record rate capped to the CIC output "
+                        f"(~{actual:,.0f} Hz) — it can't exceed 200 MHz / R.")
+        self.statusBar().showMessage(f"Recording ({rate}) to {d}", 5000)
 
     def _poll_recording(self):
         if not self._record_pending:
@@ -505,28 +515,29 @@ class MainWindow(QtWidgets.QMainWindow):
         self.trigger.save_settings(s)
 
     def _on_result(self, label, value):
-        if not label.startswith("__"):
+        if label == "__record_settings__":
+            self._start_recording(value)
+        elif not label.startswith("__"):
             self.statusBar().showMessage(f"{label}: ok", 2500)
 
     def _on_error(self, label, msg):
+        if label == "__record_settings__":
+            self.client.log.emit("warn", f"Recording settings unavailable: {msg}")
+            self._start_recording({})
+            return
         self.statusBar().showMessage(f"{label}: {msg}", 5000)
 
     def closeEvent(self, e):
         self.recorder.stop(wait=False)  # flush without blocking control heartbeats
         self._save_settings()
-        # never leave the board armed when the GUI exits
-        if self.client.is_connected():
-            try:
-                self.client.ctrl.trig_off()
-            except Exception:
-                pass
         self.data.stop()
-        self.client.disconnect_board()
+        self.client.disconnect_board(disarm=True)
         if self.recorder.busy:
             self._close_pending = True
             self.statusBar().showMessage("Finishing recording before closing…")
             e.ignore()
             return
+        self.scope.close_popouts()
         super().closeEvent(e)
 
 
