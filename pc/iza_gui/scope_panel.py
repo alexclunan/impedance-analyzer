@@ -164,12 +164,16 @@ class ScopePanel(QtWidgets.QWidget):
                 cursor.sigPositionChanged.connect(
                     lambda line, index=index: self._move_cursor(index, line.value()))
         for plot in [*self.time_plots, self.p_fft]:
+            # Axis and FFT title hints can exceed the viewport on a small screen.
+            plot.setMinimumWidth(0)
             plot.showGrid(x=True, y=True, alpha=0.3)
 
         self._tiles = {**{("mag", ch): p for ch, p in enumerate(self.p_val)},
                        **{("phase", ch): p for ch, p in enumerate(self.p_ph)},
                        ("adc", None): self.p_adc, ("fft", None): self.p_fft}
         self._popouts = {}
+        self.glw.ci.setMinimumWidth(0)
+        self.glw.ci.geometryChanged.connect(self._size_channel_columns)
         self._update_expand_choices()
         self._relayout()
         self._apply_mouse_mode()
@@ -505,24 +509,41 @@ class ScopePanel(QtWidgets.QWidget):
     def _relayout(self, *_):
         """Lay out visible channels in matching value and phase columns."""
         self.glw.clear()
-        channels = [ch for ch, chk in enumerate(self.ch_show)
-                    if chk.isChecked() and (self.chan_mask is None or ch in self.demod)]
-        groups = [group for group, _ in self._PLOT_KEYS if self.plot_chk[group].isChecked()]
+        visible = {(group, ch) for group, ch in self._tiles
+                   if self.plot_chk[group].isChecked()
+                   and (ch is None or (self.ch_show[ch].isChecked()
+                                       and (self.chan_mask is None or ch in self.demod)))}
+        docked = visible.difference(self._popouts)
+        channels = sorted({ch for _, ch in docked if ch is not None})
+        groups = [group for group, _ in self._PLOT_KEYS if any(g == group for g, _ in docked)]
         choices = []
         for index, (key, plot) in enumerate(self._tiles.items()):
             group, ch = key
-            visible = group in groups and (ch is None or ch in channels)
-            self.cmb_expand.model().item(index).setEnabled(visible)
-            if visible:
+            self.cmb_expand.model().item(index).setEnabled(key in visible)
+            if key in visible:
                 choices.append(index)
             if key in self._popouts:
-                self._popouts[key].setVisible(visible)
-            elif visible:
+                self._popouts[key].setVisible(key in visible)
+            elif key in docked:
                 col = channels.index(ch) if ch is not None else 0
                 span = max(1, len(channels)) if ch is None else 1
                 self.glw.addItem(plot, row=groups.index(group), col=col, colspan=span)
+        self._size_channel_columns()
         if self.cmb_expand.currentIndex() not in choices:
             self.cmb_expand.setCurrentIndex(choices[0] if choices else -1)
+
+    def _size_channel_columns(self):
+        # Equal stretch alone lets Qt give wider columns to longer axis labels.
+        # Set each docked tile's preferred width to its share of the live grid.
+        layout = self.glw.ci.layout
+        columns = layout.columnCount()
+        if not columns:
+            return
+        left, _, right, _ = layout.getContentsMargins()
+        space = self.glw.ci.rect().width() - left - right - (columns - 1) * layout.horizontalSpacing()
+        for plot in (*self.p_val, *self.p_ph):
+            if plot in self.glw.ci.items:
+                plot.setPreferredWidth(max(0, space / columns))
 
     def _popout_selected(self, *_):
         index = self.cmb_expand.currentIndex()

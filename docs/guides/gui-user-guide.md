@@ -94,7 +94,7 @@ Drives the instrument through `iza_ctrl`:
 ### Scope
 
 Each streaming demodulator has a column with its magnitude above its phase in
-degrees. With all four enabled, the scope shows eight tiles. **Plot value**
+degrees. Visible channel columns divide the available width equally, so two channels each fill half the scope and all four show eight tiles. **Plot value**
 switches the top row to magnitude, in-phase X, or quadrature Y. The raw ADC
 time trace and input spectrum appear below the channel tiles when the raw
 monitor is enabled.

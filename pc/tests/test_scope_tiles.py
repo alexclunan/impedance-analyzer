@@ -102,6 +102,57 @@ class ScopeTileTests(unittest.TestCase):
         s.ch_show[3].setChecked(False)
         self.assertFalse(s.glw.ci.items)
 
+    def assert_column_geometry(self, channels):
+        s = self.scope
+        _APP.processEvents()
+        s.grab()  # Exercise the same layout and paint pass as the on-screen scope.
+        layout = s.glw.ci.layout
+        left, _, right, _ = layout.getContentsMargins()
+        available = s.glw.viewport().width() - left - right
+        gap = layout.horizontalSpacing()
+        width = (available - gap * (len(channels) - 1)) / max(1, len(channels))
+        for column, ch in enumerate(channels):
+            for group in ("mag", "phase"):
+                key = (group, ch)
+                if key not in s._popouts and s.plot_chk[group].isChecked():
+                    rect = s._tiles[key].geometry()
+                    self.assertAlmostEqual(rect.width(), width, delta=1)
+                    self.assertAlmostEqual(rect.x(), left + column * (width + gap), delta=1)
+        for plot in (s.p_adc, s.p_fft):
+            self.assertAlmostEqual(plot.geometry().x(), left, delta=1)
+            self.assertAlmostEqual(plot.geometry().width(), available, delta=1)
+
+    def test_equal_widths_fill_resized_scope_for_each_visible_channel_count(self):
+        s = self.scope
+        self.feed(mask=0x1f)
+        for plot, axis_width in zip(s.p_val, (36, 93, 60, 115)):
+            plot.getAxis("left").setWidth(axis_width)
+        for panel_width in (1192, 862):
+            s.resize(panel_width, 680)
+            for channels in ((0, 1, 2, 3), (0, 2), (3,), (0, 1, 3), ()):
+                with self.subTest(width=panel_width, channels=channels):
+                    for ch, checkbox in enumerate(s.ch_show):
+                        checkbox.setChecked(ch in channels)
+                    self.assert_column_geometry(channels)
+
+    def test_detached_pairs_release_their_columns_and_dock_again(self):
+        s = self.scope
+        self.feed(mask=0x1f)
+        for group in ("mag", "phase"):
+            idx = list(s._tiles).index((group, 1))
+            s.cmb_expand.setCurrentIndex(idx)
+            s._popout_selected()
+            channels = (0, 1, 2, 3) if group == "mag" else (0, 2, 3)
+            self.assert_column_geometry(channels)
+        s.ch_show[2].setChecked(False)
+        self.assert_column_geometry((0, 3))
+        s.resize(852, 640)
+        self.assert_column_geometry((0, 3))
+        s._popouts["phase", 1].close()
+        self.assert_column_geometry((0, 1, 3))
+        s.plot_chk["phase"].setChecked(False)
+        self.assert_column_geometry((0, 3))
+
     def test_shared_time_cursor_zoom_and_live_popout(self):
         s = self.scope
         self.feed()
