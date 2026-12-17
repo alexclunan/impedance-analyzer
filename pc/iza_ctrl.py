@@ -12,7 +12,7 @@ AXI register map (rasterized-DDS bitstream, 100/200 MHz split):
                  [6]adc_input_sel (0=analog ADC, 1=am_modulator loopback)
                  [7]UNUSED (no hardware effect)
                  [8]dac_output_sel (0=dds_cos tones, 1=test/replay signal)
-  1  ANALOG1     [3:0]PGA gain code
+  1  ANALOG1     [3:0]PGA gain code, revised receiver [10:4] line correction
   2  CH_EN2      [3:0]TX tone mask, [7:4]RX demod mask
   3  FIR_COEFF_CMD  reloadable FIR loader: [15:0]coeff [17:16]op(0nop/1reset/2push/3commit)
                  [30:18]CIC rate 1000..8000 (0=unchanged, applied on commit) [31]toggle
@@ -304,6 +304,19 @@ class IzaCtrl:
             raise CtrlError("PGA code must be 0..15")
         return self._rmw(R_ANALOG, 0xF, code)
 
+    def set_ripple(self, mask, harmonics=8, freeze=False, relearn=False):
+        """Request correction on a revised receiver only. Readback confirms
+        the register, not the deployed bitstream or predictor readiness."""
+        if mask not in range(16) or harmonics not in (8, 10):
+            raise CtrlError("Use mask 0..15 and 8 or 10 harmonics")
+        old = self.reg_read(R_ANALOG)
+        new = ((old & ~0x3f0) | (mask << 4) | (int(harmonics == 10) << 8)
+               | (int(freeze) << 9)) ^ (int(relearn) << 10)
+        self.reg_write(R_ANALOG, new)
+        if self.reg_read(R_ANALOG) != new:
+            raise CtrlError("Ripple control readback failed")
+        return new
+
     # ---- SYS_CTRL0 config bits ----
     def set_demod_input(self, sel):
         """Demodulator input mux (SYS_CTRL0[6], mux_0.sel):
@@ -454,12 +467,8 @@ class IzaCtrl:
         if not FIR_RATE_MIN <= r <= FIR_RATE_MAX:
             raise CtrlError(
                 f"CIC rate {r} out of range {FIR_RATE_MIN}..{FIR_RATE_MAX}")
-        if r & (r - 1) and (r // 1000) & (r // 1000 - 1):
-            # Not fatal, but the R^4 gain step stops being an exact bit shift.
-            raise CtrlError(
-                f"CIC rate {r} is not a power-of-two multiple of 1000 "
-                f"({FIR_RATES}); the R^4 gain change would need a multiplier "
-                f"instead of a shift to normalise")
+        if r not in FIR_RATES:
+            raise CtrlError(f"Unsupported CIC rate {r}. Choose one of {FIR_RATES}")
         return r
 
     def _fir_cmd(self, op, data=0, rate=0):
@@ -693,8 +702,15 @@ def main():
     p = sub.add_parser("dac-read");  p.add_argument("addr", type=_int)
     p = sub.add_parser("adc-write"); p.add_argument("addr", type=_int); p.add_argument("val", type=_int)
     p = sub.add_parser("adc-read");  p.add_argument("addr", type=_int)
+    p = sub.add_parser("ripple", help="revised receiver only, specify RX mask or 0 for bypass")
+    p.add_argument("mask", type=_int, choices=range(16))
+    p.add_argument("--harmonics", type=int, choices=(8, 10), default=8)
+    p.add_argument("--freeze", action="store_true")
+    p.add_argument("--relearn", action="store_true")
     p = sub.add_parser("fir-load", help="upload FIR coefficients from a .coe file")
     p.add_argument("coe", help="path to a FIR .coe file")
+    p.add_argument("--legacy-gain", action="store_true",
+                   help="permit arbitrary tap sums on legacy hardware only")
     p.add_argument("--symmetric-half", action="store_true",
                    help="send only the folded half (legacy C_SYMMETRY=1 build); "
                         "default sends the full set the loader expects")
@@ -763,6 +779,9 @@ def main():
         elif args.cmd == "dac-read":  print(hex(c.dac_read(args.addr)))
         elif args.cmd == "adc-write": c.adc_write(args.addr, args.val); print("ok (committed)")
         elif args.cmd == "adc-read":  print(hex(c.adc_read(args.addr)))
+        elif args.cmd == "ripple":
+            word = c.set_ripple(args.mask, args.harmonics, args.freeze, args.relearn)
+            print(f"ANALOG1 request 0x{word:08x}. Check GPIO2 for revised receiver status.")
         elif args.cmd == "fir-load":
             import fir_design as fd
             taps, width = fd.read_coe(args.coe)
@@ -771,6 +790,9 @@ def main():
             # without reporting anything.
             rset = fd.loader_payload(
                 fd.reload_set(taps, symmetric=args.symmetric_half))
+            if not (args.legacy_gain or args.symmetric_half or fd.supports_receiver_gain(rset)):
+                raise CtrlError("Revisions A and B need a positive power-of-two tap sum. "
+                                "Use --legacy-gain only with the old bitstream.")
             n = c.fir_load(rset, rate=args.rate)
             print(f"fir-load: {args.coe} -> {len(taps)} taps, loaded {n} reload "
                   f"coeffs ({'symmetric half' if args.symmetric_half else 'full set'})")

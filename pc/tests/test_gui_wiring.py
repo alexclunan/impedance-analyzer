@@ -358,6 +358,25 @@ class RealWorkerTests(unittest.TestCase):
             np.testing.assert_allclose(rows[:, 0], np.arange(6) * 1000 / iza_packet.PL_CLK_HZ)
             self.assertFalse((folder / "Freq3.ziBin").exists())
 
+    def test_ripple_request_and_record_settings(self):
+        self.cl.connect_board("10.0.0.1")
+        self.cl._poll.stop()
+        self.pump()
+        panel = self.w.filters
+        self.board.regs[iza_ctrl.R_ANALOG] = 0x119
+        panel.read_rx.click()
+        self.pump()
+        self.assertTrue(panel.rx_mask[0].isChecked())
+        self.assertEqual(panel.harmonics.currentText(), "10")
+        panel.rx_mask[2].setChecked(True)
+        panel.freeze.setChecked(True)
+        panel.relearn_rx.click()
+        self.pump()
+        self.assertEqual(self.board.regs[iza_ctrl.R_ANALOG], 0x759)
+        meta = self.cl.ctrl.recording_settings()["receiver_request"]
+        self.assertEqual(meta, dict(pga_code=9, ripple_mask=5, harmonics=10, freeze=True,
+                                    fir_coefficient_sum=None, hardware_verified=False))
+
     def test_folder_cutoff_requires_a_completed_design_load(self):
         self.cl.connect_board("10.0.0.1")
         self.cl._poll.stop()

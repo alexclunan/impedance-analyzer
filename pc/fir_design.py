@@ -7,8 +7,9 @@ The CIC decimation R is programmable and the FIR runs at the CIC output rate:
     R = 1000 -> 200 kHz      R = 4000 ->  50 kHz
     R = 2000 -> 100 kHz      R = 8000 ->  25 kHz
 
-R is restricted to power-of-two multiples of 1000 so the CIC's R^4 gain change
-between rates is an exact bit shift (4*log2(R/1000) bits relative to R=1000).
+The internal CIC gain varies as R^4. The archived programmable IP already
+compensates for the four supported rates at its 48-bit output. The theoretical
+shift in the exported config describes internal growth only.
 
 QUICK START
 -----------
@@ -593,7 +594,7 @@ class Filter:
         L = [
             f"  mode / method   : {self.mode} / {self.method}",
             f"  CIC             : R={self.rate}  fs_out={self.fs:g} Hz"
-            f"  (gain shift vs R=1000: {cic_gain_shift(self.rate)} bits)",
+            f"  (internal CIC growth vs R=1000: {cic_gain_shift(self.rate)} bits)",
             f"  target -3 dB    : {self.cutoff_hz:g} Hz",
             f"  achieved -3 dB  : {m['f3_hz']:.4g} Hz   -60 dB {m['f60_hz']:.4g} Hz",
             f"  transition      : {m['transition_hz']:.4g} Hz"
@@ -783,6 +784,12 @@ def loader_payload(taps, ncoef=None, width=WIDTH):
             f"silently keep only the first {ncoef}. Rebuild fir_coeff_loader "
             f"with NCOEF={len(vals)}, or design within the current frame.")
     return vals + [0] * (ncoef - len(vals))
+
+
+def supports_receiver_gain(taps):
+    """Revisions A and B normalize by a power-of-two coefficient sum."""
+    total = sum(map(int, taps))
+    return total > 0 and (total & (total - 1)) == 0
 
 
 def active_span(taps):

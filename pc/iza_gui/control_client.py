@@ -123,7 +123,14 @@ class VerifyingCtrl(iza_ctrl.IzaCtrl):
         freqs = {ch: (self.reg_read(reg) & iza_ctrl.FCW_MASK) * iza_ctrl.RASTER_HZ
                  for ch, reg in enumerate(iza_ctrl.R_CH_FA)}
         cutoff = float(self.loaded_filter.metrics["f3_hz"]) if self.loaded_filter else None
-        return dict(freqs=freqs, channel_enable=enable, lpf_hz=cutoff, cic_rate=self.cic_rate)
+        analog = self.reg_read(iza_ctrl.R_ANALOG)
+        info = getattr(self.loaded_filter, "info", {})
+        return dict(freqs=freqs, channel_enable=enable, lpf_hz=cutoff, cic_rate=self.cic_rate,
+                    receiver_request=dict(pga_code=analog & 15, ripple_mask=(analog >> 4) & 15,
+                                          harmonics=10 if analog & 256 else 8,
+                                          freeze=bool(analog & 512),
+                                          fir_coefficient_sum=info.get("dc_sum"),
+                                          hardware_verified=False))
 
     # ---- converter chips over SPI ----
     def spi(self, bus, data):

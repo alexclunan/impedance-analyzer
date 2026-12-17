@@ -1,4 +1,5 @@
-set_property MAX_FANOUT 4 [get_nets {full_design_i/axi_smc/inst/s00_entry_pipeline/s00_mmu/inst/aw_reg_stall/Q[33]}]
+# The former AXI address stall net no longer exists in the rebuilt SmartConnect.
+# The old per-net MAX_FANOUT hint had no target in Vivado 2025.2.
 
 
 

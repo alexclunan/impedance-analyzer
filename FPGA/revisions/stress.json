@@ -1,0 +1,99 @@
+{
+  "pulse_gain": {
+    "5": {
+      "n": 154,
+      "p05": 0.9913636351033608,
+      "median": 0.9997626038560212,
+      "p95": 1.0009440825276135
+    },
+    "10": {
+      "n": 154,
+      "p05": 0.99794766700655,
+      "median": 0.9999895541284981,
+      "p95": 1.0002449010341576
+    },
+    "20": {
+      "n": 154,
+      "p05": 0.9989383376964552,
+      "median": 0.9999414946037419,
+      "p95": 1.000397682417352
+    }
+  },
+  "synthetic_drift": [
+    {
+      "line_hz": 59.9,
+      "harmonic": 1,
+      "reduction_db": 20.551840602451716
+    },
+    {
+      "line_hz": 59.9,
+      "harmonic": 8,
+      "reduction_db": 2.6887928425301104
+    },
+    {
+      "line_hz": 59.9,
+      "harmonic": 10,
+      "reduction_db": 0.9689174876529552
+    },
+    {
+      "line_hz": 59.98,
+      "harmonic": 1,
+      "reduction_db": 34.49450336127612
+    },
+    {
+      "line_hz": 59.98,
+      "harmonic": 8,
+      "reduction_db": 16.403288928019713
+    },
+    {
+      "line_hz": 59.98,
+      "harmonic": 10,
+      "reduction_db": 14.46622474043599
+    },
+    {
+      "line_hz": 60.0,
+      "harmonic": 1,
+      "reduction_db": 77.52903391773
+    },
+    {
+      "line_hz": 60.0,
+      "harmonic": 8,
+      "reduction_db": 77.73897601642584
+    },
+    {
+      "line_hz": 60.0,
+      "harmonic": 10,
+      "reduction_db": 77.31646174043549
+    },
+    {
+      "line_hz": 60.02,
+      "harmonic": 1,
+      "reduction_db": 34.419695791269056
+    },
+    {
+      "line_hz": 60.02,
+      "harmonic": 8,
+      "reduction_db": 16.402119615225878
+    },
+    {
+      "line_hz": 60.02,
+      "harmonic": 10,
+      "reduction_db": 14.474274872704832
+    },
+    {
+      "line_hz": 60.1,
+      "harmonic": 1,
+      "reduction_db": 20.412458652887835
+    },
+    {
+      "line_hz": 60.1,
+      "harmonic": 8,
+      "reduction_db": 2.6895910470257913
+    },
+    {
+      "line_hz": 60.1,
+      "harmonic": 10,
+      "reduction_db": 0.9689503570435447
+    }
+  ]
+}

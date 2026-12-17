@@ -76,7 +76,7 @@ class ZiBinRecorder:
         return self._thread is not None and self._thread.is_alive()
 
     def start(self, base_dir, freqs=None, decim=1, *, channel_enable=None, lpf_hz=None,
-              cic_rate=None):
+              cic_rate=None, receiver_request=None):
         if self.busy or self.active:
             raise RuntimeError("A recording is still active or being flushed")
         decim = max(1, int(decim))
@@ -110,6 +110,7 @@ class ZiBinRecorder:
             "raw_adc_enabled": None if channel_enable is None else bool(channel_enable & 0x100),
             "lpf_cutoff_hz": lpf_hz,
             "cic_decimation": cic_rate,
+            "receiver_request": receiver_request,
         }
         self._decim = decim
         self._gcount = 0

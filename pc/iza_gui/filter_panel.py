@@ -38,6 +38,7 @@ import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets
 
 import fir_design as fd
+import iza_ctrl
 
 from . import theme
 from .widgets import labeled_row
@@ -115,6 +116,7 @@ class FilterPanel(QtWidgets.QWidget):
         left.addWidget(self._build_spec())
         left.addWidget(self._build_structure())
         left.addWidget(self._build_actions())
+        left.addWidget(self._build_ripple())
         left.addWidget(self._build_readout(), 1)
         inner = QtWidgets.QWidget()
         inner.setLayout(left)
@@ -279,6 +281,68 @@ class FilterPanel(QtWidgets.QWidget):
         lay.addWidget(self.status)
         return box
 
+    def _build_ripple(self):
+        box = QtWidgets.QGroupBox("60 Hz correction · revised FPGA")
+        lay = QtWidgets.QVBoxLayout(box)
+        row = QtWidgets.QHBoxLayout()
+        self.rx_mask = [QtWidgets.QCheckBox(f"RX{n}") for n in range(4)]
+        for cb in self.rx_mask:
+            row.addWidget(cb)
+        lay.addLayout(row)
+        self.harmonics = QtWidgets.QComboBox()
+        self.harmonics.addItems(["8", "10"])
+        lay.addWidget(labeled_row("Harmonics", self.harmonics))
+        self.freeze = QtWidgets.QCheckBox("Freeze after learning")
+        lay.addWidget(self.freeze)
+        row = QtWidgets.QHBoxLayout()
+        self.read_rx = QtWidgets.QPushButton("Read")
+        self.apply_rx = QtWidgets.QPushButton("Apply")
+        self.relearn_rx = QtWidgets.QPushButton("Apply + relearn")
+        for button in (self.read_rx, self.apply_rx, self.relearn_rx):
+            row.addWidget(button)
+        lay.addLayout(row)
+        self.rx_note = QtWidgets.QLabel()
+        self.rx_note.setWordWrap(True)
+        lay.addWidget(self.rx_note)
+        self.read_rx.clicked.connect(lambda: self.client.submit(
+            "Read ripple request", lambda c: c.reg_read(iza_ctrl.R_ANALOG)))
+        self.apply_rx.clicked.connect(lambda: self._apply_ripple(False))
+        self.relearn_rx.clicked.connect(lambda: self._apply_ripple(True))
+        self.client.result.connect(self._ripple_result)
+        self.client.error.connect(self._ripple_error)
+        self.client.connected.connect(self._reset_ripple)
+        self._reset_ripple()
+        return box
+
+    def _reset_ripple(self, connected=False):
+        for cb in self.rx_mask:
+            cb.setChecked(False)
+        self.freeze.setChecked(False)
+        self.harmonics.setCurrentIndex(0)
+        self.rx_note.setText("Read the current request before editing. Clear all channels "
+                             "and apply for bypass. Disarm before changing settings.")
+
+    def _apply_ripple(self, relearn):
+        mask = sum(1 << i for i, cb in enumerate(self.rx_mask) if cb.isChecked())
+        h = int(self.harmonics.currentText())
+        frozen = self.freeze.isChecked()
+        self.client.submit("Apply ripple request",
+                           lambda c: c.set_ripple(mask, h, frozen, relearn))
+
+    def _ripple_result(self, label, word):
+        if label not in ("Read ripple request", "Apply ripple request"):
+            return
+        for i, cb in enumerate(self.rx_mask):
+            cb.setChecked(bool(word & (16 << i)))
+        self.harmonics.setCurrentIndex((word >> 8) & 1)
+        self.freeze.setChecked(bool(word & 512))
+        self.rx_note.setText("Register request only. FPGA readiness unverified. "
+                             "Allow 250 ms to learn after filter settling.")
+
+    def _ripple_error(self, label, message):
+        if label in ("Read ripple request", "Apply ripple request"):
+            self.rx_note.setText(message)
+
     def _build_readout(self):
         box = QtWidgets.QGroupBox("Result")
         lay = QtWidgets.QVBoxLayout(box)
@@ -432,7 +496,7 @@ class FilterPanel(QtWidgets.QWidget):
             ("CIC droop at f3", f"{m.get('cic_droop_db', float('nan')):.5f} dB"),
             ("", ""),
             ("CIC rate R", f"{f.rate}   ({f.fs/1e3:g} kHz out)"),
-            ("CIC gain shift", f"{fd.cic_gain_shift(f.rate)} bits vs R=1000"),
+            ("Internal CIC growth", f"{fd.cic_gain_shift(f.rate)} bits vs R=1000"),
             ("Method", f.method),
             ("Taps", f"{len(f.ints)} of {f.frame}"
                      + ("  left-justified" if f.left_justified else "")),
@@ -535,6 +599,15 @@ class FilterPanel(QtWidgets.QWidget):
         try:
             taps, _w = fd.read_coe(path)
             payload = fd.loader_payload(taps, HW_PROFILE["ncoef"])
+            if not fd.supports_receiver_gain(payload):
+                choice = QtWidgets.QMessageBox.warning(
+                    self, "Legacy FIR only",
+                    "This tap sum will fault a Revision A or B receiver. "
+                    "Continue only for a legacy bitstream.",
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.No)
+                if choice != QtWidgets.QMessageBox.Yes:
+                    return
         except Exception as e:                      # noqa: BLE001
             self.client.log.emit("err", f"FIR .coe load failed: {e}")
             self.status.setText("✗ " + str(e))
