@@ -1288,7 +1288,7 @@ proc cr_bd_full_design { parentCell } {
   # Create instance: system_ila_0, and set properties
   set system_ila_0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:system_ila:1.1 system_ila_0 ]
   set_property -dict [list \
-    CONFIG.C_DATA_DEPTH {131072} \
+    CONFIG.C_DATA_DEPTH {32768} \
     CONFIG.C_MON_TYPE {NATIVE} \
     CONFIG.C_NUM_OF_PROBES {1} \
     CONFIG.C_PROBE0_TYPE {0} \
@@ -1514,7 +1514,8 @@ proc cr_bd_full_design { parentCell } {
   [get_bd_pins demod_frame_combiner_0/adc] \
   [get_bd_pins iza_rx/adc]
   connect_bd_net [get_bd_pins demod_frame_combiner_0/overflow] [get_bd_pins iza_rx/overflow]
-  connect_bd_net [get_bd_pins iza_rx/status] [get_bd_pins axi_gpio_0/gpio2_io_i]
+  connect_bd_net [get_bd_pins iza_rx/status] [get_bd_pins axi_gpio_0/gpio2_io_i] [get_bd_pins AXI_register_file_1/rx_status]
+  connect_bd_net [get_bd_pins iza_rx/active_config] [get_bd_pins AXI_register_file_1/rx_config]
   connect_bd_net -net packetizer_run_Dout  [get_bd_pins packetizer_run/Dout] \
   [get_bd_pins output_packetizer_v2/run]
   connect_bd_net -net processing_system7_0_FCLK_CLK0  [get_bd_pins main_clk_wiz/clk_out1] \

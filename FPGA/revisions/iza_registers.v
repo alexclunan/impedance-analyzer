@@ -5,6 +5,7 @@ module iza_registers(
  (* X_INTERFACE_INFO="xilinx.com:signal:clock:1.0 s00_axi_aclk CLK",
     X_INTERFACE_PARAMETER="ASSOCIATED_BUSIF S00_AXI, ASSOCIATED_RESET s00_axi_aresetn" *)
  input wire s00_axi_aclk,
+ input wire [31:0] rx_status,rx_config,
  (* X_INTERFACE_INFO="xilinx.com:signal:reset:1.0 s00_axi_aresetn RST",
     X_INTERFACE_PARAMETER="POLARITY ACTIVE_LOW" *)
  input wire s00_axi_aresetn,
@@ -57,6 +58,9 @@ module iza_registers(
        ={slv_reg[15],slv_reg[14],slv_reg[13],slv_reg[12],slv_reg[11],slv_reg[10],
          slv_reg[9],slv_reg[8],slv_reg[7],slv_reg[6],slv_reg[5],slv_reg[4],
          slv_reg[3],slv_reg[2],slv_reg[1],slv_reg[0]};
+ // A full write with ANALOG1[15:11]=10101 selects a read-only window.
+ // Snapshot both mailbox words on the same AXI clock. Never alter trigger wires.
+ reg [31:0] saved_health,saved_config;
  reg aw,w;
  reg [3:0] index,mask;
  reg [31:0] data;
@@ -79,11 +83,18 @@ module iza_registers(
      end
      if(aw && w) begin
        aw<=0; w<=0; s00_axi_bvalid<=1;
+       if(index==1) begin saved_health<=rx_status; saved_config<=rx_config; end
        for(k=0;k<4;k=k+1)
          if(mask[k]) slv_reg[index][8*k+:8]<=data[8*k+:8];
      end else if(s00_axi_bready) s00_axi_bvalid<=0;
      if(s00_axi_arready && s00_axi_arvalid) begin
        s00_axi_rvalid<=1; s00_axi_rdata<=slv_reg[s00_axi_araddr[5:2]];
+       if(ANALOG1[15:11]==5'b10101) case(s00_axi_araddr[5:2])
+         11: s00_axi_rdata<=32'h495a4303;
+         12: s00_axi_rdata<=saved_health;
+         13: s00_axi_rdata<=saved_config;
+         default: ;
+       endcase
      end else if(s00_axi_rready) s00_axi_rvalid<=0;
    end
  end

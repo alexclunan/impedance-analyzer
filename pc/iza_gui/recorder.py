@@ -115,6 +115,7 @@ class ZiBinRecorder:
         self._decim = decim
         self._gcount = 0
         self._start_wall = time.time()
+        self._diagnostics = queue.SimpleQueue()
         self._q = queue.Queue(maxsize=128)
         self._stop = threading.Event()
         self._queued_bytes = 0
@@ -147,6 +148,15 @@ class ZiBinRecorder:
                 self.error += "; " + message
             self.active = False
             self._stop.set()
+
+    def diagnostic(self, **event):
+        if self.active:
+            self._diagnostics.put(dict(utc_seconds=time.time(), **event))
+
+    def invalidate(self, reason):
+        if self.active:
+            self.diagnostic(fault=reason)
+            self._fail(reason)
 
     def on_batch(self, b):
         if not self.active:
@@ -319,6 +329,10 @@ class ZiBinRecorder:
                 self._fail(f"Recording metadata could not be finalized: {exc}")
 
     def _write_metadata(self, state):
+        if not self._diagnostics.empty():
+            with open(os.path.join(self.session_dir, "correction.jsonl"), "a", encoding="utf8") as log:
+                while not self._diagnostics.empty():
+                    log.write(json.dumps(self._diagnostics.get(), allow_nan=False) + "\n")
         with self._lock:
             recording = {"state": state, "error": self.error,
                          "accepted_records": self._accepted_records,

@@ -33,7 +33,10 @@ def profile(size, ethernet=False):
     ]
     tail = ''
     if ethernet:
-        for line in Path(__file__).with_name('uEnv.txt').read_text('ascii').splitlines():
+        template = Path(__file__).with_name('network-boot.template')
+        if not template.exists():
+            template = Path(__file__).with_name('uEnv.txt')
+        for line in template.read_text('ascii').splitlines():
             if line.startswith('uenvcmd='):
                 tail = '; ' + line.split('=', 1)[1]
             else:

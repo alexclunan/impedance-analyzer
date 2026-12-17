@@ -50,11 +50,21 @@ def basis(step):
     theta[1::2]-=2500
     return 32767-lut[pos],lut[theta%10000]
 
-def model(x,step=4,h=8,freeze=False):
+def model(x,step=4,h=8,freeze=False,trim=0,phase_ticks=None):
     """Integer sample model. Inputs are signed FIR I and Q after normalization."""
     w,ref=basis(step)
     n=len(w)
     blocks=x.reshape(-1,n,2)
+    dynamic=trim or phase_ticks is not None
+    if dynamic:
+        # Constant signed mHz offset. The RTL retains a signed remainder.
+        j=np.arange(len(x),dtype=np.int64)
+        phase=(j*step*3+np.sign(trim)*(j*step*abs(trim)//20000)
+               if phase_ticks is None else phase_ticks)
+        lut=np.rint(32767*np.cos(2*np.pi*np.arange(10000)/10000)).astype('int64')
+        theta=np.repeat(np.arange(1,11),2)[:,None]*phase
+        theta[1::2]-=2500
+        ref=lut[theta%10000].reshape(20,-1,n).transpose(1,0,2)
     # Python ints for the MAC where the worst-case sum needs more than 64 bits.
     weighted=(((blocks>>10)-(blocks[:,:1]>>10))*w[None,:,None])>>16
     limit=int(abs(weighted).max())*32767*n
@@ -65,7 +75,8 @@ def model(x,step=4,h=8,freeze=False):
         hist=np.lib.stride_tricks.sliding_window_view(coef[:-1],5,axis=0)
         middle=np.partition(hist,2,axis=-1)[...,2]
         if freeze: middle[:]=middle[0]
-        pred=ref[:2*h].T@middle[:,:2*h]
+        waves=ref[5:,:2*h].transpose(0,2,1) if dynamic else ref[:2*h].T
+        pred=waves@middle[:,:2*h]
         out[5:]=np.clip(blocks[5:]-(pred>>5),-2**47,2**47-1)
     return out.reshape(-1,2)
 
@@ -79,13 +90,28 @@ def b_vectors():
             assert np.max(np.diff(a[:,0]))<4e-5
             raw=np.rint(a[:,1:3]*SCALE/2).astype('int64')
     with open('b.txt','w') as f:
-        for step,h,frozen in [(4,8,0),(4,10,1),(8,10,0),(2,8,0),(1,10,0)]:
+        for step,h,frozen,trim in [(4,8,0,0),(4,10,1,0),(8,10,0,0),(2,8,0,0),
+                                   (1,10,0,0),(4,8,0,-133),(8,10,0,107)]:
             if step==4: x=raw
             else:
                 t=np.arange(60000//step)*step/200000
                 x=np.c_[2e11+2e9*np.sin(2*np.pi*60*t)+1e8*np.cos(2*np.pi*600*t),
                          -3e11+3e8*np.cos(2*np.pi*120*t)]
                 x=np.rint(x).astype('int64')
-            y=model(x,step,h,frozen)
-            print(step*1000,h,frozen,len(x),file=f)
-            np.savetxt(f,np.c_[x,y],fmt='%d')
+            y=model(x,step,h,frozen,trim)
+            print(step*1000,h,frozen,len(x),trim,file=f)
+            np.savetxt(f,np.c_[x,y,np.full(len(x),trim)],fmt='%d')
+        # Change sign during learning, and again after warmup. Include a
+        # retained fractional tick at each update, without resetting the NCO.
+        trim=np.repeat([0,299,-167,99,-240,0,15,-2],2500)
+        phase=[]
+        base=residual=0
+        for correction in trim:
+            phase.append(base)
+            residual+=4*int(correction)
+            carry=int(residual/20000)
+            residual-=carry*20000
+            base=(base+12+carry)%10000
+        y=model(raw,phase_ticks=np.array(phase))
+        print(4000,8,0,len(raw),0,file=f)
+        np.savetxt(f,np.c_[raw,y,trim],fmt='%d')

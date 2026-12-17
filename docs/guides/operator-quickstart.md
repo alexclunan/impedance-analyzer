@@ -61,6 +61,8 @@ python -m iza_gui
 Or use the CLI live plotter: `python iza_plotter.py --port 7100 --window 3`.
 
 ## Record
+For [Revision C](receiver-boot.md) select TX0 or TX0 and TX1. Choose **Filter → Pair and track** and wait for **Verified**. Keep the corrected data (RX0/1) and simultaneous uncorrected references (RX2/3) together. A fault marks the recording failed. Use Full rate for the initial test. Clearing **Require verified pairs to record** selects unverified diagnostics only.
+
 Choose a **Rec rate** in the connection bar — pick a preset (Full ~200 kHz down
 to ~200 Hz) or type any rate (e.g. `5 kHz`, `7500`) — and click **Record**. The
 session folder includes the timestamp, active tones, LPF cutoff when known,

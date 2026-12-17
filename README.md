@@ -176,7 +176,7 @@ python -m iza_gui
 | Path | Contents |
 |---|---|
 | `FPGA/` | RTL, boot utilities, constraints and fabric specification. The root `rebuild.tcl` regenerates the Vivado project. |
-| [FPGA/revisions](FPGA/revisions/README.md) | Main receiver, AXI register bank, gain correction, predictive line removal, regression and [SD boot instructions](docs/guides/receiver-boot.md) |
+| [FPGA/revisions](FPGA/revisions/README.md) | Revision C receiver, AXI register bank, gain correction, paired harmonic tracking, regression and [SD boot instructions](docs/guides/receiver-boot.md) |
 | `FPGA/Custom Hardware Source Files/` | Remaining board RTL and earlier standalone components. The revised receiver supersedes fir_coeff_loader.v in the main design. |
 | `pc/` | Host software: the `iza_gui` desktop application, the command-line tools, the shared protocol library, and the FIR designer |
 | `petalinux_overlay/meta-user/` | PetaLinux recipes: the `dma-proxy` kernel module, the `iza-stream` application, the device tree, and the network configuration |

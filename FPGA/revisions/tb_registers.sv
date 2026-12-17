@@ -5,7 +5,7 @@ module tb_registers;
  wire awr,wr,arr,bv,rv;
  reg [15:0] addr=0; reg [31:0] data=0; reg [3:0] mask=0;
  wire [31:0] r,reg0,reg1,reg3,reg15;
- iza_registers dut(.s00_axi_aclk(clk),.s00_axi_aresetn(rst),
+ iza_registers dut(.rx_status(32'ha301b00f),.rx_config(32'h0641f010),.s00_axi_aclk(clk),.s00_axi_aresetn(rst),
    .s00_axi_awaddr(addr),.s00_axi_awprot(3'b0),.s00_axi_awvalid(aw),.s00_axi_awready(awr),
    .s00_axi_wdata(data),.s00_axi_wstrb(mask),.s00_axi_wvalid(w),.s00_axi_wready(wr),
    .s00_axi_bvalid(bv),.s00_axi_bready(br),.s00_axi_araddr(addr),.s00_axi_arprot(3'b0),
@@ -42,6 +42,17 @@ module tb_registers;
    store_word(1,32'hff000788,3);
    readback(1,32'hdead0788);
    if({reg0,reg1,reg3,reg15}!==128'hdead1000dead0788dead1003dead100f) $fatal(1,"map");
+   store_word(1,32'h0640a810,15);
+   readback(1,32'h0640a810);
+   readback(11,32'h495a4303);
+   readback(12,32'ha301b00f);
+   readback(13,32'h0641f010);
+   if(dut.SPARE11!==32'hdead100b || dut.SPARE12!==32'hdead100c || dut.SPARE13!==32'hdead100d)
+     $fatal(1,"trigger registers changed");
+   store_word(1,32'h06400010,15);
+   readback(11,32'hdead100b);
+   readback(12,32'hdead100c);
+   readback(13,32'hdead100d);
    $display("PASS tb_registers"); $finish;
  end
  initial #10000 $fatal(1,"timeout");

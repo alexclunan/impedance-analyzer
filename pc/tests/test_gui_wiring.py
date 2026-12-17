@@ -4,6 +4,7 @@ How the DAC re-init warning is wired: the status-poll probe, stale-result
 dropping in ControlClient, and the panel / status bar / command log through a
 real (offscreen, never shown) MainWindow.  Skipped if no Qt binding."""
 
+import json
 import os
 from pathlib import Path
 import struct
@@ -314,7 +315,100 @@ class RealWorkerTests(unittest.TestCase):
         self.assertEqual(self.w.control.run_state.text(), "RUNNING")
         self.assertEqual(self.w.control.dac_lbl.text(), "DAC initialized")
 
+    def test_verified_clean_stop_and_missing_final_readback(self):
+        from test_correction import Board, batch
+        board = Board()
+        self.w.ip_edit.setText("127.0.0.1")
+        self.w._connect()
+        self.cl._poll.stop()
+        self.pump()
+        ctrl = self.cl.ctrl
+        with mock.patch.object(ctrl, "reg_read", board.reg_read), \
+                mock.patch.object(ctrl, "reg_write", board.reg_write), \
+                mock.patch.object(ctrl, "trig_off", board.trig_off):
+            self.w.filters.pair.click()
+            self.pump()
+            self.w.guard.poll.stop()
+            self.w.guard.request()
+            self.pump()
+            self.w.guard.batch(batch())
+            for lost in (False, True):
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory", return_value=tmp), \
+                        mock.patch.object(self.w.settings, "setValue"):
+                    self.w.cmb_recrate.setEditText("Full")
+                    self.w.btn_rec.click()
+                    self.pump()
+                    self.assertTrue(self.w.recorder.active)
+                    self.w.data.batch.emit(batch(offset=self.w.guard.monitor.last//4000+1))
+                    board.drop = lost
+                    self.w.btn_rec.click()
+                    self.pump()
+                    self.w.recorder.stop()
+                    self.w._poll_recording()
+                    folder = Path(self.w.recorder.session_dir)
+                    info = json.loads((folder / "meta.json").read_text())
+                    self.assertEqual(info["recording"]["state"], "failed" if lost else "complete")
+                    self.assertEqual(info["recording"]["written_records"], 50000)
+                    log = (folder / "correction.jsonl").read_text()
+                    self.assertIn("lost packet" if lost else "final_hardware", log)
+                    if not lost:
+                        self.assertTrue(self.w.guard.problem())
+                        self.w.guard.batch(batch(offset=110000))
+                        self.assertEqual(self.w.guard.problem(), "")
+
+    def test_verified_record_requires_status_and_stops_on_clip(self):
+        from test_correction import Board, batch
+        board = Board()
+        self.w.ip_edit.setText("127.0.0.1")
+        self.w._connect()
+        self.cl._poll.stop()
+        self.pump()
+        self.assertTrue(self.w.filters.require_c.isChecked())
+        self.w.btn_rec.click()
+        self.assertFalse(self.w.recorder.active)
+        ctrl = self.cl.ctrl
+        with mock.patch.object(ctrl, "reg_read", board.reg_read), \
+                mock.patch.object(ctrl, "reg_write", board.reg_write), \
+                mock.patch.object(ctrl, "trig_off", board.trig_off):
+            self.w.filters.pair.click()
+            self.pump()
+            self.w.guard.poll.stop()
+            self.w.guard.request()
+            self.pump()
+            self.w.guard.batch(batch())
+            self.assertEqual(self.w.guard.problem(), "")
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory", return_value=tmp), \
+                    mock.patch.object(self.w.settings, "setValue"):
+                self.w.cmb_recrate.setEditText("Full")
+                with mock.patch.object(ctrl, "recording_settings", side_effect=iza_ctrl.CtrlError("lost")):
+                    self.w.btn_rec.click()
+                    self.pump()
+                    self.assertFalse(self.w.recorder.active)
+                self.w.btn_rec.click()
+                self.pump()
+                self.assertTrue(self.w.recorder.active)
+                try:
+                    self.w.data.batch.emit(batch(offset=50000))
+                    board.status |= 512
+                    self.w.guard.request()
+                    self.pump()
+                    self.assertFalse(self.w.recorder.active)
+                finally:
+                    self.w.recorder.stop()
+                folder = Path(self.w.recorder.session_dir)
+                info = json.loads((folder / "meta.json").read_text())
+                self.assertEqual(info["recording"]["state"], "failed")
+                self.assertIn("clipping", info["recording"]["error"])
+                self.assertEqual(len(info["channels"]), 4)
+                self.assertTrue(info["settings_at_start"]["receiver_request"]["hardware_verified"])
+                log = (folder / "correction.jsonl").read_text()
+                self.assertIn('"spectrum"', log)
+                self.assertIn("clipping", log)
+
     def test_hiding_a_measured_channel_keeps_all_its_recorded_rows(self):
+        self.w.filters.require_c.setChecked(False)  # explicit diagnostic mode
         self.board.regs[iza_ctrl.R_CH_EN] = 0x33      # TX/RX 0 and 1
         self.board.regs[5:7] = [40, 80]               # 500 kHz and 1 MHz
         self.w._connect()
@@ -427,6 +521,7 @@ class RealWorkerTests(unittest.TestCase):
         self.assertTrue(all((a ^ b) & (1 << 31) for a, b in zip(words, words[1:])))
 
     def test_record_without_control_settings_still_starts(self):
+        self.w.filters.require_c.setChecked(False)
         # Covers a passive receiver, and a control timeout after Connect.
         for connected in (False, True):
             with self.subTest(connected=connected), tempfile.TemporaryDirectory() as tmp, \
@@ -449,6 +544,7 @@ class RealWorkerTests(unittest.TestCase):
                 self.assertIn("_tones-unknown_LPF-unknown_", self.w.recorder.session_dir)
 
     def test_disconnect_while_reading_settings_cancels_start(self):
+        self.w.filters.require_c.setChecked(False)
         self.cl.connect_board("10.0.0.1")
         self.cl._poll.stop()
         self.pump()

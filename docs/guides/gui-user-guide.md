@@ -134,6 +134,10 @@ register-write read-back verification and trigger events.
 
 ## Recording
 
+The default requires [Revision C](receiver-boot.md). Set up TX0 or TX0 and TX1, then choose **Filter → Pair and track**. This disarms the trigger and assigns RX2 and RX3 as uncorrected references for RX0 and RX1. The mode disables raw ADC capture. Wait for **Verified**. The PC follows line frequency and checks the FPGA every half second. A gap, over-range, missing status, configuration change or failed spectral check stops recording. Inspect `recording.state` in `meta.json` and keep `correction.jsonl` with the data. See [receiver notes](../../FPGA/revisions/README.md) for the thresholds and limitations.
+
+For unverified diagnostics only, clear **Require verified pairs to record**. This stops tracking but does not clear an existing hardware request.
+
 Click **Record** and choose a destination. Each session gets a unique directory,
 for example `iza_20261202_103015_ch0-500kHz_ch1-1MHz_LPF-250Hz_div4_k3n2p8a1/D1/`.
 The GUI reads the board's tone enables and frequencies at the start of the
@@ -145,7 +149,7 @@ Scope visibility does not affect these settings.
 The LPF label gives the calculated −3 dB cutoff of a filter successfully loaded
 with **Design + Load** on this connection. The board has no coefficient readback.
 After reconnecting, or when using a raw coefficient upload, the label is
-`LPF-unknown`. With no control readback, the GUI can still record incoming
+`LPF-unknown`. In diagnostic mode without control readback the GUI can record incoming
 data and labels the tones and cutoff as unknown. The folder describes the
 initial setup. The exact snapshot is in `meta.json` under `settings_at_start`.
 The frequency column in each ziBin file also uses the starting frequency.

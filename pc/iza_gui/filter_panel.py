@@ -301,6 +301,17 @@ class FilterPanel(QtWidgets.QWidget):
         for button in (self.read_rx, self.apply_rx, self.relearn_rx):
             row.addWidget(button)
         lay.addLayout(row)
+        self.require_c = QtWidgets.QCheckBox("Require verified pairs to record")
+        self.require_c.setChecked(True)
+        self.require_c.setToolTip("Clear only for unverified diagnostic recordings.")
+        lay.addWidget(self.require_c)
+        self.pair = QtWidgets.QPushButton("Pair and track · disarms trigger")
+        self.pair.setToolTip("TX0 or TX0 + TX1. Keep amplitudes. Replace RX2/3 with "
+                             "uncorrected references and disable raw ADC capture.")
+        lay.addWidget(self.pair)
+        self.health = QtWidgets.QLabel("Pair before recording. Use TX0 or TX0 + TX1.")
+        self.health.setWordWrap(True)
+        lay.addWidget(self.health)
         self.rx_note = QtWidgets.QLabel()
         self.rx_note.setWordWrap(True)
         lay.addWidget(self.rx_note)

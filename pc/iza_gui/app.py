@@ -10,7 +10,7 @@ import sys
 
 from pyqtgraph.Qt import QtCore, QtWidgets
 
-from . import theme
+from . import theme, guard
 from .console_panel import ConsolePanel
 from .control_client import ControlClient
 from .control_panel import ControlPanel
@@ -65,6 +65,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings = QtCore.QSettings("iza", "iza_gui")
 
         self._build_ui()
+        # Guard connections precede the recorder so a bad batch is rejected.
+        self.guard = guard.Guard(self)
         self._wire()
         self._restore_settings()
 
@@ -242,7 +244,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.data.batch.connect(self.scope.on_batch)
         self.data.batch.connect(self.numeric.on_batch)
-        self.data.batch.connect(self.recorder.on_batch)   # undecimated feed
+        self.data.batch.connect(self._record_batch)   # undecimated feed
         self.data.stats.connect(self._on_stats)
 
         # trigger events -> scope markers + console line (the TriggerPanel wires
@@ -275,7 +277,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _disconnect(self):
         self._link_up = False
-        self.client.disconnect_board()
+        self.client.disconnect_board(disarm=self.guard.recording)
         self.data.stop()
         self.control.reset_sync()
         self.numeric.clear()
@@ -394,33 +396,57 @@ class MainWindow(QtWidgets.QMainWindow):
         decim = int(max(1, round(min(native / target, 1_000_000))))
         return decim, native / decim, False
 
+    def _record_batch(self, batch):
+        if not self.guard.finishing:
+            self.recorder.on_batch(batch)
+
     def _on_record(self, on):
         if not on:
             if self._record_pending:
-                self.recorder.stop(wait=False)
+                if self.guard.recording and self.recorder.active:
+                    self.guard.finish()
+                else:
+                    self.recorder.stop(wait=False)
                 self.btn_rec.setEnabled(False)
                 self.btn_rec.setText("Saving…")
             return
+        if self.guard.required and self.guard.problem():
+            self._cancel_record_start(self.guard.problem())
+            return
         base = QtWidgets.QFileDialog.getExistingDirectory(
             self, "Choose where to save the recording session",
-            self.settings.value("record_dir", "", str))
+            self.settings.value("record_dir", "", str),
+            # Windows native folder dialogs suspend Qt timers, including the
+            # stream drain and receiver watchdog. Keep monitoring while browsing.
+            options=QtWidgets.QFileDialog.Option.DontUseNativeDialog)
         if not base:
             self.btn_rec.setChecked(False)
             return
         self.settings.setValue("record_dir", base)
         self._record_start_dir = base
         self.cmb_recrate.setEnabled(False)
+        if self.guard.required and self.guard.problem():
+            self._cancel_record_start(self.guard.problem())
+            return
+        self.guard.lock(True)
         if self.client.is_connected():
             self.btn_rec.setEnabled(False)
             self.btn_rec.setText("Reading settings…")
-            self.client.submit("__record_settings__", lambda ctrl: ctrl.recording_settings())
+            if self.guard.required:
+                layout = self.guard.monitor.layout
+                self.guard.starting = True
+                self.client.submit("__record_settings__", lambda ctrl: guard.confirm(ctrl, layout))
+            else:
+                self.client.submit("__record_settings__", lambda ctrl: ctrl.recording_settings())
+        elif self.guard.required:
+            self._cancel_record_start("Connect to Revision C before recording")
         else:
             self._start_recording({})
 
     def _cancel_record_start(self, message):
         self._record_start_dir = None
         self.btn_rec.setChecked(False)
-        self.btn_rec.setText("● Record")
+        self.guard.lock(False)
         self.btn_rec.setEnabled(True)
         self.cmb_recrate.setEnabled(True)
         self.statusBar().showMessage(message)
@@ -431,11 +457,24 @@ class MainWindow(QtWidgets.QMainWindow):
         if base is None:
             return
         decim, actual, capped = self._recrate_decim()
+        if self.guard.required:
+            if not self.guard.monitor or not settings.get("receiver_request", {}).get("hardware_verified"):
+                self._cancel_record_start("Missing Revision C verification")
+                return
+            self.guard.health = settings["receiver_request"]["initial_status"]
+            if self.guard.problem() or actual <= 2 * 60.3 * self.guard.monitor.layout.harmonics:
+                self._cancel_record_start(self.guard.problem() or "Increase Rec rate to preserve harmonics")
+                return
+            settings["receiver_request"]["preflight"] = self.guard.monitor.report
         try:
             d = self.recorder.start(base, decim=decim, **settings)
         except Exception as exc:
             self._cancel_record_start(f"Recording could not start: {exc}")
             return
+        self.guard.starting = False
+        self.guard.recording = self.guard.required
+        if self.guard.recording:
+            self.recorder.diagnostic(hardware=self.guard.health, preflight=self.guard.monitor.report)
         self._record_pending = True
         self._record_error_reported = None
         self.client.log.emit("ok", f"Recording relative differential admittance to {d}")
@@ -449,6 +488,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(f"Recording ({rate}) to {d}", 5000)
 
     def _poll_recording(self):
+        self.guard.tick()
         if not self._record_pending:
             return
         self.rec_lbl.setText(self.recorder.status_text())
@@ -468,7 +508,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.recorder.busy:
             return
         self._record_pending = False
-        self.btn_rec.setText("● Record")
+        self.guard.lock(False)
         self.btn_rec.setEnabled(True)
         self.cmb_recrate.setEnabled(True)
         if self.recorder.error:
@@ -522,12 +562,21 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_error(self, label, msg):
         if label == "__record_settings__":
+            if self.guard.required:
+                self._cancel_record_start(f"Recording blocked: {msg}")
+                return
             self.client.log.emit("warn", f"Recording settings unavailable: {msg}")
             self._start_recording({})
             return
         self.statusBar().showMessage(f"{label}: {msg}", 5000)
 
     def closeEvent(self, e):
+        if self.guard.recording and self.recorder.active:
+            self._close_pending = True
+            if not self.guard.finishing:
+                self.btn_rec.setChecked(False)
+            e.ignore()
+            return
         self.recorder.stop(wait=False)  # flush without blocking control heartbeats
         self._save_settings()
         self.data.stop()

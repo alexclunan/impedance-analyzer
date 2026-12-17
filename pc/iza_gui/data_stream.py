@@ -35,7 +35,7 @@ PHASE_TO_DEG = 180.0 / np.pi
 _HDR = struct.Struct(izp.HDR_FMT)   # (magic,seq,first_ts,mask,stride,flags,plen,..)
 
 
-def _recv_loop(sock, q, stop):
+def _recv_loop(sock, q, stop, source=None):
     """Keep the kernel socket buffer drained.  Do the ABSOLUTE MINIMUM here — a
     cheap header unpack + enqueue the raw payload bytes — and defer the numpy
     deinterleave to the drain, in bulk.  Per-packet numpy on this thread used to
@@ -48,7 +48,10 @@ def _recv_loop(sock, q, stop):
     magic = izp.MAGIC
     while not stop.is_set():
         try:
-            data, _ = sock.recvfrom(2048)
+            data, peer = sock.recvfrom(2048)
+            expected = source() if source else None
+            if expected and peer[0] != expected:
+                continue
         except socket.timeout:
             continue
         except OSError:
@@ -97,6 +100,7 @@ class DataStream(QtCore.QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.guard_ip = None
         self._sock = None
         self._thread = None
         self._stop = threading.Event()
@@ -131,7 +135,7 @@ class DataStream(QtCore.QObject):
         s.bind(("0.0.0.0", port))
         self._sock = s
         self._thread = threading.Thread(target=_recv_loop,
-                                        args=(s, self._q, self._stop),
+                                        args=(s, self._q, self._stop, lambda: self.guard_ip),
                                         daemon=True)
         self._thread.start()
         self._last_stat = time.monotonic()

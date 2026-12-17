@@ -6,7 +6,7 @@ module iza_predict(
  input wire clk,resetn,valid,enable,ten,freeze,
  input wire [12:0] rate,input wire [95:0] iq,
  output reg [95:0] result,output reg strobe,output wire ready,
- output reg clip,output reg overrun
+ output reg clip,output reg overrun,input wire signed [11:0] trim_mhz
 );
  wire [3:0] step=rate==8000 ? 8 : rate==4000 ? 4 : rate==2000 ? 2 : 1;
  reg [1:0] lg;
@@ -29,10 +29,27 @@ module iza_predict(
  // phase and ROM address have separate pipeline stages so that no
  // combinational modulo arithmetic feeds a block RAM address.
  reg [13:0] base,addr,sine,harmonic,following;
+ // One grid tick = 1/10000 cycle. At 200 kS/s a 1 mHz offset
+ // contributes 1/20000 tick per sample. Scale with the CIC divisor.
+ // Accumulate once per sample, independent of the nominal Hann position.
+ reg signed [16:0] fraction,delta,total;
+ reg [4:0] increment;
+ always @(posedge clk) begin
+   delta<=$signed({{5{trim_mhz[11]}},trim_mhz}) <<< lg;
+   total<=fraction+delta;
+   if(!resetn) begin fraction<=0; increment<=3; end
+   else if(stage==4) begin
+     if(total>=17'sd20000) begin
+       fraction<=total-17'sd20000; increment<=step*3+1;
+     end else if(total<=-17'sd20000) begin
+       fraction<=total+17'sd20000; increment<=step*3-1;
+     end else begin fraction<=total; increment<=step*3; end
+   end
+ end
  reg [14:0] sum_phase,sum_base;
  always @(posedge clk) begin
    sum_phase<={1'b0,phase}+base;
-   sum_base<={1'b0,base}+step*3;
+   sum_base<={1'b0,base}+increment;
    harmonic<=sum_phase>=10000 ? sum_phase-10000 : sum_phase;
    following<=sum_base>=10000 ? sum_base-10000 : sum_base;
    sine<=phase>=2500 ? phase-2500 : phase+7500;

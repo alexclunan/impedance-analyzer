@@ -8,7 +8,8 @@ module iza_receiver(
  input wire overflow,
  output wire [15:0] cos0,cos1,cos2,cos3,
  output wire [63:0] polar0,polar1,polar2,polar3,
- output wire valid,output reg [31:0] status,output wire [31:0] qualified_cmd
+ output wire valid,output reg [31:0] status,output wire [31:0] qualified_cmd,
+ output reg [31:0] active_config
 );
  wire [63:0] fcws={fcw3,fcw2,fcw1,fcw0};
  wire [63:0] cosines;
@@ -38,6 +39,14 @@ module iza_receiver(
  always @(posedge clk) begin
     meta<={fcws,analog[17:0]};stable<=meta;old<=stable;
     if(!resetn) settings<=0; else if(old==stable) settings<=stable;
+ end
+ // A trim change slews phase without invalidating the five-block history.
+ (* ASYNC_REG="TRUE" *) reg [11:0] trim_meta,trim_sync;
+ reg [11:0] trim_prev,trim;
+ always @(posedge clk) begin
+   trim_meta<=analog[31:20]; trim_sync<=trim_meta; trim_prev<=trim_sync;
+   if(!resetn) trim<=0;
+   else if(trim_prev==trim_sync) trim<=trim_prev;
  end
  reg relearn;
  always @(posedge clk) relearn<=!resetn || (settings[81:18]!=old[81:18]) || (settings[8:0]!=old[8:0]) ||
@@ -82,7 +91,7 @@ module iza_receiver(
      .event_s_reload_tlast_unexpected(extra[c]),.m_axis_data_tdata(fir),.m_axis_data_tvalid(fir_valid[c]));
    iza_normalize normalize(clk,resetn,fir_valid[c] && !settling_now,gain_log,fir,norm,nv,clip[c]);
    iza_predict cancel(clk,resetn && !settling_now && !relearn,nv,
-     settings[4+c],settings[8],settings[9],rate,norm,clean,put,learned[c],pclip[c],overrun[c]);
+     settings[4+c],settings[8],settings[9],rate,norm,clean,put,learned[c],pclip[c],overrun[c],trim);
    modulator_chain_cordic_0_0 polar(.aclk(clk),.s_axis_cartesian_tdata(clean),
      .s_axis_cartesian_tvalid(put),.m_axis_dout_tdata(raw[64*c+:64]),.m_axis_dout_tvalid(polar_valid[c]));
  end endgenerate
@@ -103,16 +112,17 @@ module iza_receiver(
  assign valid=send && !settling_now && !fault && !data_error;
  wire ready=resetn && !settling_now && !relearn && (&learned) && !unhealthy;
  // Stable snapshot mailbox from processing clock to the GPIO read clock.
- reg [31:0] snapshot=0;
+ reg [31:0] snapshot=0,config_word=0;
  reg toggle=0,ack=0;
  (* ASYNC_REG="TRUE" *) reg [1:0] to_ctrl=0,to_rx=0,ok=0;
  always @(posedge clk) begin
    to_rx<={to_rx[0],ack};
    if(to_rx[1]==toggle) begin
+     config_word<={trim,rate[12:4],settings[10:0]};
      case(settings[17:16])
        1: snapshot<={clips,errors};
        2: snapshot<={epoch,1'b0,count,rate};
-       default: snapshot<={8'ha2,epoch,gain_log,settling_now,|clips,|errors,overflow,
+       default: snapshot<={8'ha3,epoch,gain_log,settling_now,|clips,|errors,overflow,
                          data_error,fault,busy,learned[3:0]};
      endcase
      toggle<=~toggle;
@@ -120,7 +130,7 @@ module iza_receiver(
  end
  always @(posedge ctrl_clk) begin
     to_ctrl<={to_ctrl[0],toggle};
-    if(to_ctrl[1]!=ack) begin status<=snapshot; ack<=to_ctrl[1]; end
+    if(to_ctrl[1]!=ack) begin status<=snapshot; active_config<=config_word; ack<=to_ctrl[1]; end
     ok<={ok[0],ready};
  end
  // Do not replay an old rising fire edge when readiness returns.
